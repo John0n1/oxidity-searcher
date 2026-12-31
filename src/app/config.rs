@@ -166,6 +166,14 @@ pub struct GlobalSettings {
     pub safety_max_daily_loss_wei: u128,
     #[serde(default = "default_rpc_capability_strict")]
     pub rpc_capability_strict: bool,
+    /// When true, load HTTP/WS endpoints from data/global_data.json
+    /// wallet_registry and fail over to the next endpoint on RPC failure or
+    /// rate limit, wrapping back to the first.
+    #[serde(default = "default_false")]
+    pub rpc_registry_failover: bool,
+    /// Skip loopback RPC URLs. Used while a local node is still syncing.
+    #[serde(default = "default_true")]
+    pub rpc_skip_localhost: bool,
     #[serde(default = "default_chainlink_feed_conflict_strict")]
     pub chainlink_feed_conflict_strict: bool,
     #[serde(default = "default_chainlink_feed_audit_strict")]
@@ -773,6 +781,8 @@ fn is_passthrough_env_key(key: &str) -> bool {
         "CHAINLINK_FEED_CONFLICT_STRICT",
         "CHAINLINK_FEED_AUDIT_STRICT",
         "RPC_CAPABILITY_STRICT",
+        "RPC_REGISTRY_FAILOVER",
+        "RPC_SKIP_LOCALHOST",
         "BUNDLE_USE_REPLACEMENT_UUID",
         "BUNDLE_CANCEL_PREVIOUS",
         "ALLOW_UNKNOWN_ROUTER_DECODE",
@@ -1686,6 +1696,18 @@ impl GlobalSettings {
         self.receipt_confirm_blocks.max(1)
     }
 
+    pub fn rpc_registry_failover_enabled(&self) -> bool {
+        env_bool("RPC_REGISTRY_FAILOVER").unwrap_or(self.rpc_registry_failover)
+    }
+
+    pub fn rpc_skip_localhost_enabled(&self) -> bool {
+        env_bool("RPC_SKIP_LOCALHOST").unwrap_or(self.rpc_skip_localhost)
+    }
+
+    pub fn global_data_file(&self) -> Result<String, AppError> {
+        self.global_data_path()
+    }
+
     pub fn rpc_capability_strict_for_chain(&self, chain_id: u64) -> bool {
         if chain_id == constants::CHAIN_ETHEREUM {
             self.rpc_capability_strict
@@ -2270,6 +2292,8 @@ mod tests {
             safety_max_daily_gas_wei: default_safety_max_daily_gas_wei(),
             safety_max_daily_loss_wei: default_safety_max_daily_loss_wei(),
             rpc_capability_strict: default_rpc_capability_strict(),
+            rpc_registry_failover: default_false(),
+            rpc_skip_localhost: default_true(),
             chainlink_feed_conflict_strict: default_chainlink_feed_conflict_strict(),
             chainlink_feed_audit_strict: default_chainlink_feed_audit_strict(),
             bundle_use_replacement_uuid: default_bundle_use_replacement_uuid(),

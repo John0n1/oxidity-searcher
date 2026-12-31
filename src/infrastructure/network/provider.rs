@@ -4,6 +4,8 @@
 #![allow(clippy::uninlined_format_args)]
 
 use crate::common::error::AppError;
+use crate::infrastructure::network::failover::FailoverHttp;
+use crate::infrastructure::network::registry_rpc::redact_rpc_url;
 use alloy::network::Ethereum;
 use alloy::providers::RootProvider;
 use alloy::transports::Authorization;
@@ -123,6 +125,76 @@ impl ConnectionFactory {
 
         let provider = RootProvider::new_http(url);
         Ok(provider)
+    }
+
+    /// Build an HTTP provider that rotates through registry endpoints on failure.
+    pub fn http_failover(urls: &[String]) -> Result<HttpProvider, AppError> {
+        if urls.is_empty() {
+            return Err(AppError::Config(
+                "RPC registry failover needs at least one HTTP endpoint".into(),
+            ));
+        }
+        if urls.len() == 1 {
+            tracing::info!(
+                target: "rpc",
+                endpoint = %redact_rpc_url(&urls[0]),
+                "Using single registry HTTP endpoint"
+            );
+            return Self::http(&urls[0], None);
+        }
+
+        let mut endpoints = Vec::with_capacity(urls.len());
+        for url in urls {
+            let parsed =
+                Url::parse(url).map_err(|e| AppError::Config(format!("Invalid RPC URL: {}", e)))?;
+            endpoints.push((url.clone(), Http::<reqwest::Client>::new(parsed)));
+        }
+        let failover = FailoverHttp::new(endpoints).map_err(AppError::Config)?;
+        tracing::info!(
+            target: "rpc",
+            endpoints = urls.len(),
+            first = %redact_rpc_url(&urls[0]),
+            "Using registry HTTP failover"
+        );
+        Ok(RootProvider::new(RpcClient::new(failover, false)))
+    }
+
+    /// Connect to the first reachable websocket, then keep the remaining URLs unused.
+    /// HTTP failover still covers later request failures.
+    pub async fn ws_first(
+        urls: &[String],
+        provider_jwt_secret_path: Option<&str>,
+    ) -> Result<(WsProvider, String), AppError> {
+        if urls.is_empty() {
+            return Err(AppError::Config(
+                "RPC registry failover needs at least one websocket endpoint".into(),
+            ));
+        }
+        let mut last_error = None;
+        for url in urls {
+            match Self::ws(url, provider_jwt_secret_path).await {
+                Ok(provider) => {
+                    tracing::info!(
+                        target: "rpc",
+                        endpoint = %redact_rpc_url(url),
+                        "Using registry websocket endpoint"
+                    );
+                    return Ok((provider, url.clone()));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "rpc",
+                        endpoint = %redact_rpc_url(url),
+                        error = %e,
+                        "Registry websocket failed; trying next endpoint"
+                    );
+                    last_error = Some(e);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            AppError::Connection("all registry websocket endpoints failed".into())
+        }))
     }
 
     pub async fn ws(

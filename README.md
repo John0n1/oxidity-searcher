@@ -89,6 +89,8 @@ The runtime reads environment variables and an optional TOML file. See [`docs/CO
 | `OXIDITY_FLASHLOAN_CONTRACT_ADDRESS` | Deployed executor | No |
 | `HTTP_PROVIDER` / `HTTP_PROVIDER_1` | HTTP JSON-RPC | No |
 | `WEBSOCKET_PROVIDER` / `WEBSOCKET_PROVIDER_1` | Websocket RPC | No |
+| `RPC_REGISTRY_FAILOVER` | Use `wallet_registry` RPC lists and fail over | No |
+| `RPC_SKIP_LOCALHOST` | Skip loopback RPC URLs | No |
 | `IPC_PROVIDER` / `IPC_PROVIDER_1` | Optional IPC | No |
 | `CHAINS` | Chain IDs, first boot `1` | No |
 | `OXIDITY_SHADOW_MODE` / `SHADOW_MODE` | Force no broadcast | No |
