@@ -31,7 +31,8 @@ use crate::common::error::AppError;
 use crate::common::retry::retry_async;
 use crate::core::executor::BundleItem;
 use crate::data::db::{
-    ExecutionAttemptRecord, ExecutionEstimateRecord, SettlementDeltaRecord, SettlementRecord,
+    DecodedSwapRecord, ExecutionAttemptRecord, ExecutionEstimateRecord, PlannedCandidateRecord,
+    SettlementDeltaRecord, SettlementRecord, SimulationFailureRecord,
 };
 use crate::data::executor::UnifiedHardenedExecutor;
 use crate::network::gas::GasFees;
@@ -44,7 +45,7 @@ use crate::services::strategy::decode::{
 };
 use crate::services::strategy::planning::bundles::NonceLease;
 use crate::services::strategy::planning::{
-    ApproveTx, BackrunTx, ExecutionPlanner, FrontRunTx, PlanType, PlannerInput,
+    ApproveTx, BackrunTx, DecisionTrace, ExecutionPlanner, FrontRunTx, PlanType, PlannerInput,
 };
 use crate::services::strategy::routers::registry_v2_router_addresses;
 use crate::services::strategy::settlement::{SettlementSnapshot, u256_to_i256_saturating};
@@ -259,6 +260,191 @@ impl StrategyExecutor {
             )
             .await;
         Ok(())
+    }
+
+    fn router_kind_label(kind: RouterKind) -> &'static str {
+        match kind {
+            RouterKind::V2Like => "V2Like",
+            RouterKind::V3Like => "V3Like",
+            RouterKind::V4Like => "V4Like",
+        }
+    }
+
+    fn format_path(path: &[Address]) -> String {
+        path.iter()
+            .map(|token| format!("{token:#x}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn candidate_id(
+        chain_id: u64,
+        opportunity_id: &str,
+        source: &str,
+        plan_type: &str,
+        size_wei: &str,
+        target_token: Address,
+    ) -> String {
+        format!("{chain_id}:{opportunity_id}:{source}:{plan_type}:{size_wei}:{target_token:#x}")
+    }
+
+    async fn persist_decoded_swap(
+        &self,
+        opportunity_id: &str,
+        source: &str,
+        observed: &ObservedSwap,
+    ) -> Result<(), AppError> {
+        let router = format!("{:#x}", observed.router);
+        let path = Self::format_path(&observed.path);
+        let amount_in = observed.amount_in.to_string();
+        let min_out = observed.min_out.to_string();
+        let recipient = format!("{:#x}", observed.recipient);
+        self.db
+            .save_decoded_swap(&DecodedSwapRecord {
+                chain_id: self.chain_id,
+                opportunity_id,
+                source,
+                router: &router,
+                router_kind: Self::router_kind_label(observed.router_kind),
+                path: &path,
+                amount_in: &amount_in,
+                min_out: &min_out,
+                recipient: &recipient,
+            })
+            .await
+    }
+
+    async fn persist_planned_candidates(
+        &self,
+        opportunity_id: &str,
+        source: &str,
+        target_token: Address,
+        decision: &DecisionTrace,
+    ) -> Result<Option<String>, AppError> {
+        let target_token_hex = format!("{target_token:#x}");
+        if decision.candidates.is_empty() {
+            let reason = decision
+                .rejection_reason
+                .as_deref()
+                .unwrap_or("no_candidate");
+            let candidate_id = Self::candidate_id(
+                self.chain_id,
+                opportunity_id,
+                source,
+                "rejected",
+                "0",
+                target_token,
+            );
+            self.db
+                .save_planned_candidate(&PlannedCandidateRecord {
+                    candidate_id: &candidate_id,
+                    chain_id: self.chain_id,
+                    opportunity_id,
+                    source,
+                    target_token: Some(&target_token_hex),
+                    plan_type: "rejected",
+                    funding_asset: None,
+                    size_wei: "0",
+                    funding_headroom_wei: None,
+                    selected: false,
+                    rejected_reason: Some(reason),
+                    planned_tx_hash: None,
+                    status: "rejected",
+                })
+                .await?;
+            return Ok(None);
+        }
+
+        let best = decision.best_plan.as_ref();
+        let mut selected_id = None;
+        for candidate in &decision.candidates {
+            let size_wei = candidate.size_wei.to_string();
+            let headroom = candidate.funding_headroom_wei.to_string();
+            let funding_asset = candidate.funding_asset.map(|asset| format!("{asset:#x}"));
+            let selected = best.is_some_and(|best_plan| {
+                best_plan.plan_type == candidate.plan_type
+                    && best_plan.size_wei == candidate.size_wei
+                    && best_plan.funding_asset == candidate.funding_asset
+            });
+            let status = if candidate.rejected_reason.is_some() {
+                "rejected"
+            } else {
+                "planned"
+            };
+            let candidate_id = Self::candidate_id(
+                self.chain_id,
+                opportunity_id,
+                source,
+                candidate.plan_type.as_str(),
+                &size_wei,
+                target_token,
+            );
+            self.db
+                .save_planned_candidate(&PlannedCandidateRecord {
+                    candidate_id: &candidate_id,
+                    chain_id: self.chain_id,
+                    opportunity_id,
+                    source,
+                    target_token: Some(&target_token_hex),
+                    plan_type: candidate.plan_type.as_str(),
+                    funding_asset: funding_asset.as_deref(),
+                    size_wei: &size_wei,
+                    funding_headroom_wei: Some(&headroom),
+                    selected,
+                    rejected_reason: candidate.rejected_reason.as_deref(),
+                    planned_tx_hash: None,
+                    status,
+                })
+                .await?;
+            if selected {
+                selected_id = Some(candidate_id);
+            }
+        }
+        Ok(selected_id)
+    }
+
+    async fn mark_candidate_status(
+        &self,
+        candidate_id: Option<&str>,
+        status: &str,
+        planned_tx_hash: Option<&str>,
+    ) -> Result<(), AppError> {
+        let Some(candidate_id) = candidate_id else {
+            return Ok(());
+        };
+        self.db
+            .update_planned_candidate_status(candidate_id, status, planned_tx_hash)
+            .await
+    }
+
+    async fn persist_simulation_failure(
+        &self,
+        ledger: &SimulationLedgerContext<'_>,
+        reason: &str,
+        fail_index: Option<u64>,
+        fail_to: Option<&str>,
+        fail_selector: Option<&str>,
+    ) -> Result<(), AppError> {
+        self.db
+            .save_simulation_failure(&SimulationFailureRecord {
+                chain_id: self.chain_id,
+                opportunity_id: ledger.opportunity_id,
+                candidate_id: ledger.candidate_id,
+                strategy: Some(ledger.strategy),
+                planned_tx_hash: ledger.planned_tx_hash,
+                source: ledger.source,
+                reason,
+                fail_index,
+                fail_to,
+                fail_selector,
+            })
+            .await?;
+        self.mark_candidate_status(
+            ledger.candidate_id,
+            "simulation_failed",
+            ledger.planned_tx_hash,
+        )
+        .await
     }
 
     async fn settlement_accounts(&self) -> Vec<Address> {
@@ -694,6 +880,8 @@ impl StrategyExecutor {
                     gas_hint,
                     U256::ZERO,
                     (None, None),
+                    &format!("{:#x}", tx.tx_hash()),
+                    "signal_arb",
                 )
                 .await?
             else {
@@ -726,6 +914,12 @@ impl StrategyExecutor {
             let overrides = StateOverridesBuilder::default()
                 .with_balance(self.signer.address(), parts.sim_balance)
                 .with_nonce(self.signer.address(), lease.base);
+            let strategy_label = if liquidation_signal {
+                "strategy_liquidation"
+            } else {
+                "strategy_atomic_arb"
+            };
+            let planned_hash = format!("{:#x}", backrun.hash);
             let Some(profit) = self
                 .simulate_and_score(
                     bundle_requests,
@@ -737,6 +931,13 @@ impl StrategyExecutor {
                     gas_hint,
                     &parts.gas_fees,
                     observed.router,
+                    &SimulationLedgerContext {
+                        opportunity_id: Some(&parts.opportunity_id),
+                        candidate_id: parts.candidate_id.as_deref(),
+                        strategy: strategy_label,
+                        source: &parts.source,
+                        planned_tx_hash: Some(&planned_hash),
+                    },
                 )
                 .await?
             else {
@@ -750,18 +951,11 @@ impl StrategyExecutor {
                 );
                 continue;
             }
-
-            let strategy_label = if liquidation_signal {
-                "strategy_liquidation"
-            } else {
-                "strategy_atomic_arb"
-            };
             let opportunity_id = format!("{:#x}", tx.tx_hash());
             let estimate_id = format!(
                 "{}:{}:{}:{:#x}",
                 self.chain_id, strategy_label, opportunity_id, token
             );
-            let planned_hash = format!("{:#x}", backrun.hash);
             self.persist_execution_estimate(
                 &estimate_id,
                 Some(&opportunity_id),
@@ -925,6 +1119,8 @@ impl StrategyExecutor {
                 tx.gas_limit(),
                 tx.value(),
                 (None, None),
+                &format!("{:#x}", tx.tx_hash()),
+                "bot_trapping",
             )
             .await?
         else {
@@ -1778,7 +1974,12 @@ impl StrategyExecutor {
             "mempool",
             true,
         ) {
-            SwapDecodeOutcome::Observed(observed) => observed,
+            SwapDecodeOutcome::Observed(observed) => {
+                let opportunity_id = format!("{:#x}", tx.tx_hash());
+                self.persist_decoded_swap(&opportunity_id, "mempool", &observed)
+                    .await?;
+                observed
+            }
             SwapDecodeOutcome::UnknownRouter => {
                 if let Some(submitted) = self
                     .try_signal_driven_arb(tx, to_addr, received_at, "unknown_router")
@@ -1827,6 +2028,8 @@ impl StrategyExecutor {
                 tx.gas_limit(),
                 tx.value(),
                 (None, None),
+                &format!("{:#x}", tx.tx_hash()),
+                "mempool",
             )
             .await?
         {
@@ -1871,6 +2074,7 @@ impl StrategyExecutor {
             .with_nonce(self.signer.address(), lease.base);
 
         let sim_start = received_at;
+        let planned_hash = format!("{:#x}", backrun.hash);
         let profit = match self
             .simulate_and_score(
                 bundle_requests,
@@ -1882,6 +2086,13 @@ impl StrategyExecutor {
                 tx.gas_limit(),
                 &parts.gas_fees,
                 observed_swap.router,
+                &SimulationLedgerContext {
+                    opportunity_id: Some(&parts.opportunity_id),
+                    candidate_id: parts.candidate_id.as_deref(),
+                    strategy: "strategy_v1",
+                    source: &parts.source,
+                    planned_tx_hash: Some(&planned_hash),
+                },
             )
             .await?
         {
@@ -1926,7 +2137,6 @@ impl StrategyExecutor {
         }
         let opportunity_id = format!("{tx_hash:#x}");
         let estimate_id = format!("{}:strategy_v1:{opportunity_id}", self.chain_id);
-        let planned_hash = format!("{:#x}", backrun.hash);
         self.persist_execution_estimate(
             &estimate_id,
             Some(&opportunity_id),
@@ -2065,7 +2275,12 @@ impl StrategyExecutor {
             "mev_share",
             false,
         ) {
-            SwapDecodeOutcome::Observed(observed) => observed,
+            SwapDecodeOutcome::Observed(observed) => {
+                let opportunity_id = format!("{:#x}", hint.tx_hash);
+                self.persist_decoded_swap(&opportunity_id, "mev_share", &observed)
+                    .await?;
+                observed
+            }
             SwapDecodeOutcome::UnknownRouter
             | SwapDecodeOutcome::DecodeFailed
             | SwapDecodeOutcome::Skip => return Ok(None),
@@ -2084,6 +2299,8 @@ impl StrategyExecutor {
                 gas_limit_hint,
                 hint.value,
                 (hint.max_fee_per_gas, hint.max_priority_fee_per_gas),
+                &format!("{:#x}", hint.tx_hash),
+                "mev_share",
             )
             .await?
         {
@@ -2147,6 +2364,7 @@ impl StrategyExecutor {
             .with_nonce(self.signer.address(), lease.base);
 
         let sim_start = received_at;
+        let planned_hash = format!("{:#x}", backrun.hash);
         let profit = match self
             .simulate_and_score(
                 bundle_requests,
@@ -2158,6 +2376,13 @@ impl StrategyExecutor {
                 gas_limit_hint,
                 &parts.gas_fees,
                 observed_swap.router,
+                &SimulationLedgerContext {
+                    opportunity_id: Some(&parts.opportunity_id),
+                    candidate_id: parts.candidate_id.as_deref(),
+                    strategy: "strategy_mev_share",
+                    source: &parts.source,
+                    planned_tx_hash: Some(&planned_hash),
+                },
             )
             .await?
         {
@@ -2202,7 +2427,6 @@ impl StrategyExecutor {
             return Ok(None);
         }
         let estimate_id = format!("{}:strategy_mev_share:{victim_tx_hash}", self.chain_id);
-        let planned_hash = format!("{:#x}", backrun.hash);
         self.persist_execution_estimate(
             &estimate_id,
             Some(&victim_tx_hash),
@@ -2332,6 +2556,8 @@ impl StrategyExecutor {
         gas_limit_hint: u64,
         victim_value: U256,
         fee_hints: (Option<u128>, Option<u128>),
+        opportunity_id: &str,
+        source: &str,
     ) -> Result<Option<BundleParts>, AppError> {
         let (mut gas_fees, real_balance) = self.per_block_inputs().await?;
         self.boost_fees(&mut gas_fees, fee_hints.0, fee_hints.1);
@@ -2516,6 +2742,9 @@ impl StrategyExecutor {
         };
         self.stats.record_decision_trace(planner_trace.clone());
         tracing::debug!(target: "planner", trace = %planner_trace, "Execution planner decision");
+        let selected_candidate_id = self
+            .persist_planned_candidates(opportunity_id, source, target_token, &planner_decision)
+            .await?;
 
         let Some(best_plan) = planner_decision.best_plan.as_ref() else {
             let reason = planner_decision
@@ -2771,12 +3000,24 @@ impl StrategyExecutor {
                                 || err_msg.contains("Flashloan quoted V3 roundtrip insolvent"));
                         if !is_v3_fallback_eligible {
                             self.log_skip(SkipReason::BackrunBuildFailed, &err_msg);
+                            self.mark_candidate_status(
+                                selected_candidate_id.as_deref(),
+                                "build_failed",
+                                None,
+                            )
+                            .await?;
                             return Ok(None);
                         }
 
                         let alt_v2_routers = registry_v2_router_addresses(self.chain_id);
                         if alt_v2_routers.is_empty() {
                             self.log_skip(SkipReason::BackrunBuildFailed, &err_msg);
+                            self.mark_candidate_status(
+                                selected_candidate_id.as_deref(),
+                                "build_failed",
+                                None,
+                            )
+                            .await?;
                             return Ok(None);
                         }
 
@@ -2836,6 +3077,12 @@ impl StrategyExecutor {
                                     fallback_errors.join(" | ")
                                 ),
                             );
+                            self.mark_candidate_status(
+                                selected_candidate_id.as_deref(),
+                                "build_failed",
+                                None,
+                            )
+                            .await?;
                             return Ok(None);
                         }
                     }
@@ -2889,6 +3136,8 @@ impl StrategyExecutor {
                     gas_fees.max_fee_per_gas
                 ),
             );
+            self.mark_candidate_status(selected_candidate_id.as_deref(), "build_failed", None)
+                .await?;
             return Ok(None);
         }
 
@@ -2896,6 +3145,14 @@ impl StrategyExecutor {
         // Keep real wallet balance in simulation overrides to avoid false
         // "insufficient MaxFeePerGas for sender balance" rejections.
         let sim_balance = wallet_chain_balance;
+
+        let planned_hash = format!("{:#x}", backrun.hash);
+        self.mark_candidate_status(
+            selected_candidate_id.as_deref(),
+            "planned",
+            Some(&planned_hash),
+        )
+        .await?;
 
         Ok(Some(BundleParts {
             gas_fees,
@@ -2907,6 +3164,9 @@ impl StrategyExecutor {
             approvals,
             backrun,
             executor_request: executor_request.map(|(_, req, _)| req),
+            candidate_id: selected_candidate_id,
+            opportunity_id: opportunity_id.to_string(),
+            source: source.to_string(),
         }))
     }
 
@@ -3001,6 +3261,7 @@ impl StrategyExecutor {
         gas_limit_hint: u64,
         gas_fees: &GasFees,
         router: Address,
+        ledger: &SimulationLedgerContext<'_>,
     ) -> Result<Option<ProfitOutcome>, AppError> {
         let signer_prefund_credit_wei =
             Self::signer_bundle_prefund_credit_wei(&bundle_requests, self.signer.address());
@@ -3030,7 +3291,7 @@ impl StrategyExecutor {
         }
         let override_state = overrides.build();
         let simulation_requests = bundle_requests.clone();
-        let bundle_sims = retry_async(
+        let bundle_sims = match retry_async(
             move |_| {
                 let simulator = self.simulator.clone();
                 let requests = simulation_requests.clone();
@@ -3044,16 +3305,25 @@ impl StrategyExecutor {
             2,
             std::time::Duration::from_millis(100),
         )
-        .await?;
+        .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(err) => {
+                let reason = err.to_string();
+                self.persist_simulation_failure(ledger, &reason, None, None, None)
+                    .await?;
+                return Err(err);
+            }
+        };
         if bundle_sims.len() != bundle_requests.len() {
-            self.log_skip(
-                SkipReason::SimulationFailed,
-                &format!(
-                    "bundle sim outcome count mismatch expected={} got={}",
-                    bundle_requests.len(),
-                    bundle_sims.len()
-                ),
+            let detail = format!(
+                "bundle sim outcome count mismatch expected={} got={}",
+                bundle_requests.len(),
+                bundle_sims.len()
             );
+            self.log_skip(SkipReason::SimulationFailed, &detail);
+            self.persist_simulation_failure(ledger, &detail, None, None, None)
+                .await?;
             tracing::warn!(
                 target: "simulation",
                 expected = bundle_requests.len(),
@@ -3151,6 +3421,14 @@ impl StrategyExecutor {
                 );
             }
             self.log_skip(SkipReason::SimulationFailed, &detail);
+            self.persist_simulation_failure(
+                ledger,
+                &detail,
+                u64::try_from(failed_idx).ok(),
+                Some(&failed_to),
+                Some(&failed_selector),
+            )
+            .await?;
             if backrun.uses_flashloan
                 && Self::simulation_failure_is_flashloan_insolvency_like(&detail)
                 && let Ok(asset) = failed_flashloan_asset.parse::<Address>()
@@ -3184,6 +3462,8 @@ impl StrategyExecutor {
             return Ok(None);
         }
         self.record_router_sim(router, true);
+        self.mark_candidate_status(ledger.candidate_id, "simulated", ledger.planned_tx_hash)
+            .await?;
 
         let simulated_settled_profit_amount = bundle_sims
             .iter()
@@ -3458,6 +3738,17 @@ struct BundleParts {
     approvals: Vec<ApproveTx>,
     backrun: BackrunTx,
     executor_request: Option<TransactionRequest>,
+    candidate_id: Option<String>,
+    opportunity_id: String,
+    source: String,
+}
+
+struct SimulationLedgerContext<'a> {
+    opportunity_id: Option<&'a str>,
+    candidate_id: Option<&'a str>,
+    strategy: &'a str,
+    source: &'a str,
+    planned_tx_hash: Option<&'a str>,
 }
 
 struct ProfitOutcome {
@@ -3477,8 +3768,11 @@ struct ProfitOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::constants::default_uniswap_v2_router;
     use crate::services::strategy::execution::strategy::dummy_executor_for_tests;
+    use crate::services::strategy::routers::UniV2Router;
     use alloy::rpc::types::eth::TransactionRequest;
+    use alloy_sol_types::SolCall;
 
     #[test]
     fn apply_nonce_plan_orders_txes() {
@@ -3919,5 +4213,173 @@ mod tests {
 
         assert!(executor.is_unguarded_competitor_swap(&unguarded));
         assert!(!executor.is_unguarded_competitor_swap(&guarded));
+    }
+
+    #[tokio::test]
+    async fn measurement_ledger_persists_decoded_plan_and_failed_simulation() {
+        let exec = dummy_executor_for_tests().await;
+        let router = default_uniswap_v2_router(1).expect("mainnet v2 router");
+        let token = Address::repeat_byte(0x44);
+        let recipient = Address::repeat_byte(0x55);
+        let amount_in = U256::from(1_000_000_000_000_000_000u64);
+        let min_out = U256::from(900_000_000_000_000_000u64);
+        let call = UniV2Router::swapExactETHForTokensCall {
+            amountOutMin: min_out,
+            path: vec![exec.wrapped_native, token],
+            to: recipient,
+            deadline: U256::from(u64::MAX),
+        };
+
+        let observed = match exec.decode_observed_swap_for_router_call(
+            router,
+            &call.abi_encode(),
+            amount_in,
+            "mempool_decoded",
+            "mempool",
+            true,
+        ) {
+            SwapDecodeOutcome::Observed(observed) => observed,
+            SwapDecodeOutcome::Skip
+            | SwapDecodeOutcome::UnknownRouter
+            | SwapDecodeOutcome::DecodeFailed => {
+                panic!("expected a decoded V2 swap from known calldata")
+            }
+        };
+        assert_eq!(observed.amount_in, amount_in);
+        assert_eq!(observed.min_out, min_out);
+        assert_eq!(observed.path, vec![exec.wrapped_native, token]);
+
+        exec.persist_decoded_swap("0xvictim", "mempool", &observed)
+            .await
+            .expect("decoded swap write");
+
+        let decision = ExecutionPlanner.plan(&PlannerInput {
+            wallet_balance: U256::from(2_000_000_000_000_000_000u128),
+            gas_cost_estimate: U256::from(200_000_000_000_000u64),
+            flashloan_asset: Some(exec.wrapped_native),
+            flashloan_available: false,
+            base_trade_hint: amount_in,
+            min_size: U256::from(1u64),
+            max_size: amount_in,
+            safety_margin_bps: 800,
+            uncertainty_bps: 400,
+        });
+        assert!(
+            !decision.candidates.is_empty(),
+            "planner should emit an own-capital candidate"
+        );
+        let selected = exec
+            .persist_planned_candidates("0xvictim", "mempool", token, &decision)
+            .await
+            .expect("candidate write")
+            .expect("selected candidate");
+
+        exec.persist_simulation_failure(
+            &SimulationLedgerContext {
+                opportunity_id: Some("0xvictim"),
+                candidate_id: Some(&selected),
+                strategy: "strategy_v1",
+                source: "mempool",
+                planned_tx_hash: Some("0xplanned"),
+            },
+            "execution reverted: STF",
+            Some(1),
+            Some(&format!("{router:#x}")),
+            Some("0x7ff36ab5"),
+        )
+        .await
+        .expect("simulation failure write");
+
+        let passed_decision = ExecutionPlanner.plan(&PlannerInput {
+            wallet_balance: U256::from(2_000_000_000_000_000_000u128),
+            gas_cost_estimate: U256::from(200_000_000_000_000u64),
+            flashloan_asset: Some(exec.wrapped_native),
+            flashloan_available: false,
+            base_trade_hint: U256::from(2_000u64),
+            min_size: U256::from(1u64),
+            max_size: U256::from(2_000u64),
+            safety_margin_bps: 800,
+            uncertainty_bps: 400,
+        });
+        let passed_selected = exec
+            .persist_planned_candidates("0xpassed", "mempool", token, &passed_decision)
+            .await
+            .expect("passed candidate write")
+            .expect("passed selected candidate");
+        exec.mark_candidate_status(Some(&passed_selected), "simulated", Some("0xpassedhash"))
+            .await
+            .expect("mark simulated");
+        exec.db
+            .save_execution_estimate(&ExecutionEstimateRecord {
+                estimate_id: "1:strategy_v1:0xpassed",
+                chain_id: 1,
+                strategy: "strategy_v1",
+                opportunity_id: Some("0xpassed"),
+                planned_tx_hash: Some("0xpassedhash"),
+                settlement_token: &format!("{:#x}", exec.wrapped_native),
+                estimated_gross_wei: "30",
+                estimated_gas_wei: "5",
+                estimated_bribe_wei: "1",
+                estimated_flashloan_premium_wei: "0",
+                estimated_net_wei: "24",
+                simulation_block_number: Some(100),
+                simulation_block_hash: None,
+            })
+            .await
+            .expect("passed estimate");
+
+        let decoded = exec
+            .db
+            .decoded_swaps_for_opportunity(1, "0xvictim")
+            .await
+            .expect("decoded query");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].amount_in, amount_in.to_string());
+        assert_eq!(decoded[0].min_out, min_out.to_string());
+        assert_eq!(decoded[0].source, "mempool");
+        assert!(decoded[0].path.contains(&format!("{:#x}", token)));
+
+        let failed_candidates = exec
+            .db
+            .planned_candidates_for_opportunity(1, "0xvictim")
+            .await
+            .expect("failed candidate query");
+        assert!(failed_candidates.iter().any(|row| row.selected));
+        assert!(
+            failed_candidates
+                .iter()
+                .any(|row| row.status == "simulation_failed")
+        );
+
+        let failures = exec
+            .db
+            .simulation_failures_for_opportunity(1, "0xvictim")
+            .await
+            .expect("failure query");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, "execution reverted: STF");
+        assert_eq!(failures[0].fail_selector.as_deref(), Some("0x7ff36ab5"));
+        assert_eq!(failures[0].candidate_id.as_deref(), Some(selected.as_str()));
+
+        let passed_candidates = exec
+            .db
+            .planned_candidates_for_opportunity(1, "0xpassed")
+            .await
+            .expect("passed candidate query");
+        assert!(
+            passed_candidates
+                .iter()
+                .any(|row| row.status == "simulated")
+        );
+
+        let rate = exec.db.simulation_fail_rate(1).await.expect("fail rate");
+        assert_eq!(rate.failed, 1);
+        assert_eq!(rate.passed, 1);
+        assert_eq!(rate.attempted, 2);
+        assert_eq!(
+            exec.db.settlement_count(1).await.expect("settlement count"),
+            0,
+            "shadow measurement must not write realized settlements"
+        );
     }
 }
