@@ -17,7 +17,9 @@ struct FailoverEndpoint {
 }
 
 /// Sequential HTTP JSON-RPC failover. On transport failure or rate limit, the
-/// next registry endpoint is tried, wrapping back to the first.
+/// next registry endpoint is tried, wrapping back to the first. A missing
+/// optional method stays on the current endpoint. A missing required method
+/// tries the next endpoint without treating the miss as success.
 #[derive(Clone)]
 pub struct FailoverHttp {
     endpoints: Arc<Vec<FailoverEndpoint>>,
@@ -48,22 +50,24 @@ impl FailoverHttp {
     async fn dispatch(&self, req: RequestPacket) -> Result<ResponsePacket, TransportError> {
         let len = self.endpoints.len();
         let start = self.index.load(Ordering::Relaxed) % len;
+        let methods: Vec<String> = req.method_names().map(ToOwned::to_owned).collect();
         let mut last_transport_error: Option<TransportError> = None;
-        let mut last_rate_limited: Option<ResponsePacket> = None;
+        let mut last_retryable: Option<ResponsePacket> = None;
 
         for offset in 0..len {
             let idx = (start + offset) % len;
             let endpoint = &self.endpoints[idx];
             let mut client = endpoint.client.clone();
             match client.call(req.clone()).await {
-                Ok(packet) if packet_should_failover(&packet) => {
+                Ok(packet) if packet_should_failover(&packet, &methods) => {
                     tracing::warn!(
                         target: "rpc",
                         endpoint = %redact_rpc_url(&endpoint.url),
                         error = %packet_error_summary(&packet),
-                        "RPC rate-limited or unavailable; trying next registry endpoint"
+                        methods = %methods.join(","),
+                        "RPC endpoint cannot serve this request; trying next registry endpoint"
                     );
-                    last_rate_limited = Some(packet);
+                    last_retryable = Some(packet);
                     self.advance_from(idx);
                 }
                 Ok(packet) => {
@@ -90,7 +94,7 @@ impl FailoverHttp {
             }
         }
 
-        if let Some(packet) = last_rate_limited {
+        if let Some(packet) = last_retryable {
             return Ok(packet);
         }
         Err(last_transport_error.unwrap_or_else(|| {
@@ -119,16 +123,39 @@ impl Service<RequestPacket> for FailoverHttp {
     }
 }
 
-pub fn packet_should_failover(packet: &ResponsePacket) -> bool {
+pub fn packet_should_failover(packet: &ResponsePacket, methods: &[String]) -> bool {
     packet
         .iter_errors()
-        .any(|err| rpc_error_should_failover(err.code, err.message.as_ref()))
+        .any(|err| rpc_error_should_failover_for_methods(err.code, err.message.as_ref(), methods))
 }
 
 pub fn rpc_error_should_failover(code: i64, message: &str) -> bool {
+    rpc_error_should_failover_for_methods(code, message, &[])
+}
+
+pub fn rpc_error_should_failover_for_methods(code: i64, message: &str, methods: &[String]) -> bool {
     if code == 3 {
         return false;
     }
+    if rpc_error_is_rate_limited_or_unavailable(code, message) {
+        return true;
+    }
+    if rpc_error_is_method_miss(code, message) {
+        return request_requires_method(methods);
+    }
+    false
+}
+
+pub fn method_is_optional(method: &str) -> bool {
+    let method = method.to_ascii_lowercase();
+    method.starts_with("debug_") || method.starts_with("trace_") || method == "rpc_modules"
+}
+
+fn request_requires_method(methods: &[String]) -> bool {
+    methods.is_empty() || methods.iter().any(|method| !method_is_optional(method))
+}
+
+fn rpc_error_is_rate_limited_or_unavailable(code: i64, message: &str) -> bool {
     if matches!(code, -32005 | 429 | -32016) {
         return true;
     }
@@ -139,12 +166,21 @@ pub fn rpc_error_should_failover(code: i64, message: &str) -> bool {
         || msg.contains("429")
         || msg.contains("timeout")
         || msg.contains("temporarily unavailable")
-        || msg.contains("does not exist/is not available")
-        || msg.contains("method not found")
         || msg.contains("unauthorized")
         || msg.contains("invalid api key")
         || msg.contains("forbidden")
         || msg.contains("api key")
+}
+
+fn rpc_error_is_method_miss(code: i64, message: &str) -> bool {
+    if code == -32601 {
+        return true;
+    }
+    let msg = message.to_ascii_lowercase();
+    msg.contains("method not found")
+        || msg.contains("does not exist/is not available")
+        || msg.contains("not whitelisted")
+        || (msg.contains("namespace") && msg.contains("disabled"))
 }
 
 fn packet_error_summary(packet: &ResponsePacket) -> String {
@@ -164,16 +200,34 @@ mod tests {
     use url::Url;
 
     #[test]
-    fn execution_reverts_do_not_fail_over() {
+    fn classifier_keeps_optional_method_miss_and_moves_required_miss() {
         assert!(!rpc_error_should_failover(3, "execution reverted"));
         assert!(rpc_error_should_failover(
             -32005,
             "Rate limit exceeded. To obtain higher limits, please request a personal token"
         ));
-        assert!(rpc_error_should_failover(
+        assert!(!rpc_error_should_failover_for_methods(
             -32601,
-            "the method debug_traceCall does not exist/is not available"
+            "the method debug_traceCall does not exist/is not available",
+            &["debug_traceCall".to_string()]
         ));
+        assert!(!rpc_error_should_failover_for_methods(
+            -32601,
+            "Method not found",
+            &["debug_traceCallMany".to_string()]
+        ));
+        assert!(rpc_error_should_failover_for_methods(
+            -32601,
+            "rpc method is not whitelisted",
+            &["eth_call".to_string()]
+        ));
+        assert!(rpc_error_should_failover_for_methods(
+            -32601,
+            "Method not found",
+            &["eth_call".to_string()]
+        ));
+        assert!(method_is_optional("debug_traceCall"));
+        assert!(!method_is_optional("eth_call"));
     }
 
     fn error_packet(code: i64, message: &str) -> ResponsePacket {
@@ -190,9 +244,25 @@ mod tests {
     #[test]
     fn packet_classifier_matches_publicnode_rate_limit() {
         let packet = error_packet(-32005, "Rate limit exceeded");
-        assert!(packet_should_failover(&packet));
+        assert!(packet_should_failover(
+            &packet,
+            &["eth_chainId".to_string()]
+        ));
         let revert = error_packet(3, "execution reverted");
-        assert!(!packet_should_failover(&revert));
+        assert!(!packet_should_failover(&revert, &["eth_call".to_string()]));
+        let optional_miss = error_packet(
+            -32601,
+            "the method debug_traceCall does not exist/is not available",
+        );
+        assert!(!packet_should_failover(
+            &optional_miss,
+            &["debug_traceCall".to_string()]
+        ));
+        let required_miss = error_packet(-32601, "rpc method is not whitelisted");
+        assert!(packet_should_failover(
+            &required_miss,
+            &["eth_call".to_string()]
+        ));
     }
 
     async fn spawn_rpc_server(body: &'static str) -> String {
@@ -218,6 +288,22 @@ mod tests {
         format!("http://{addr}")
     }
 
+    fn chain_id_request() -> RequestPacket {
+        alloy_json_rpc::RequestPacket::Single(
+            alloy_json_rpc::Request::new("eth_chainId", Id::Number(1), ())
+                .serialize()
+                .expect("serialize"),
+        )
+    }
+
+    fn debug_trace_request() -> RequestPacket {
+        alloy_json_rpc::RequestPacket::Single(
+            alloy_json_rpc::Request::new("debug_traceCall", Id::Number(1), ())
+                .serialize()
+                .expect("serialize"),
+        )
+    }
+
     #[tokio::test]
     async fn rate_limit_moves_to_next_endpoint_and_wraps() {
         let limited = spawn_rpc_server(
@@ -237,12 +323,7 @@ mod tests {
             ),
         ];
         let mut failover = FailoverHttp::new(endpoints).expect("failover");
-        let req = alloy_json_rpc::RequestPacket::Single(
-            alloy_json_rpc::Request::new("eth_chainId", Id::Number(1), ())
-                .serialize()
-                .expect("serialize"),
-        );
-        let response = failover.call(req).await.expect("response");
+        let response = failover.call(chain_id_request()).await.expect("response");
         assert!(response.is_success(), "expected healthy endpoint to answer");
         assert_eq!(failover.current_url(), healthy);
 
@@ -254,5 +335,54 @@ mod tests {
             ResponsePacket::Batch(_) => panic!("unexpected batch"),
         };
         assert_eq!(raw, "\"0x1\"");
+    }
+
+    #[tokio::test]
+    async fn optional_method_miss_stays_on_current_endpoint() {
+        let missing = spawn_rpc_server(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method debug_traceCall does not exist/is not available"}}"#,
+        )
+        .await;
+        let other = spawn_rpc_server(r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#).await;
+        let endpoints = vec![
+            (
+                missing.clone(),
+                Http::new(Url::parse(&missing).expect("missing url")),
+            ),
+            (
+                other.clone(),
+                Http::new(Url::parse(&other).expect("other url")),
+            ),
+        ];
+        let mut failover = FailoverHttp::new(endpoints).expect("failover");
+        let response = failover
+            .call(debug_trace_request())
+            .await
+            .expect("response");
+        assert!(!response.is_success());
+        assert_eq!(failover.current_url(), missing);
+    }
+
+    #[tokio::test]
+    async fn required_method_miss_tries_next_endpoint() {
+        let blocked = spawn_rpc_server(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"rpc method is not whitelisted"}}"#,
+        )
+        .await;
+        let healthy = spawn_rpc_server(r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#).await;
+        let endpoints = vec![
+            (
+                blocked.clone(),
+                Http::new(Url::parse(&blocked).expect("blocked url")),
+            ),
+            (
+                healthy.clone(),
+                Http::new(Url::parse(&healthy).expect("healthy url")),
+            ),
+        ];
+        let mut failover = FailoverHttp::new(endpoints).expect("failover");
+        let response = failover.call(chain_id_request()).await.expect("response");
+        assert!(response.is_success());
+        assert_eq!(failover.current_url(), healthy);
     }
 }
