@@ -34,13 +34,17 @@ target/release/oxidity-searcher --config config.toml --print-effective-config
 target/release/oxidity-searcher --config config.toml --shadow-mode
 ```
 
-Shadow mode needs a local node. After a run, inspect SQLite estimates only as a starting point:
+Shadow mode needs a local node. After a run, query the SQLite ledger. Decoded swaps, planned candidates, and failed simulations are durable. Passed simulations still land in `execution_estimates`. Shadow mode does not write `settlements`.
 
 ```bash
+sqlite3 oxidity_searcher.db "SELECT * FROM decoded_swaps ORDER BY observed_at DESC LIMIT 20;"
+sqlite3 oxidity_searcher.db "SELECT candidate_id, opportunity_id, plan_type, size_wei, selected, status FROM planned_candidates ORDER BY created_at DESC LIMIT 20;"
+sqlite3 oxidity_searcher.db "SELECT opportunity_id, reason, fail_selector, created_at FROM simulation_failures ORDER BY created_at DESC LIMIT 20;"
+sqlite3 oxidity_searcher.db "SELECT (SELECT COUNT(*) FROM simulation_failures) AS failed, (SELECT COUNT(*) FROM planned_candidates WHERE status='simulated') AS passed;"
 sqlite3 oxidity_searcher.db "SELECT * FROM execution_estimates ORDER BY created_at DESC LIMIT 10;"
 ```
 
-The next proof is whether those estimates correspond to profit on later realized state. A successful start is not that proof.
+Simulation fail rate is `failed / (failed + passed)` from those two counts. The next proof is whether estimates correspond to profit on later realized state. A successful start is not that proof.
 
 ## Contract tests
 

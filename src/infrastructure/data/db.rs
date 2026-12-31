@@ -82,6 +82,95 @@ pub struct ReorgedSettlement {
     pub actual_gas_cost_wei: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct DecodedSwapRecord<'a> {
+    pub chain_id: u64,
+    pub opportunity_id: &'a str,
+    pub source: &'a str,
+    pub router: &'a str,
+    pub router_kind: &'a str,
+    pub path: &'a str,
+    pub amount_in: &'a str,
+    pub min_out: &'a str,
+    pub recipient: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredDecodedSwap {
+    pub opportunity_id: String,
+    pub source: String,
+    pub router: String,
+    pub router_kind: String,
+    pub path: String,
+    pub amount_in: String,
+    pub min_out: String,
+    pub recipient: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlannedCandidateRecord<'a> {
+    pub candidate_id: &'a str,
+    pub chain_id: u64,
+    pub opportunity_id: &'a str,
+    pub source: &'a str,
+    pub target_token: Option<&'a str>,
+    pub plan_type: &'a str,
+    pub funding_asset: Option<&'a str>,
+    pub size_wei: &'a str,
+    pub funding_headroom_wei: Option<&'a str>,
+    pub selected: bool,
+    pub rejected_reason: Option<&'a str>,
+    pub planned_tx_hash: Option<&'a str>,
+    pub status: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredPlannedCandidate {
+    pub candidate_id: String,
+    pub opportunity_id: String,
+    pub source: String,
+    pub plan_type: String,
+    pub size_wei: String,
+    pub selected: bool,
+    pub rejected_reason: Option<String>,
+    pub planned_tx_hash: Option<String>,
+    pub status: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimulationFailureRecord<'a> {
+    pub chain_id: u64,
+    pub opportunity_id: Option<&'a str>,
+    pub candidate_id: Option<&'a str>,
+    pub strategy: Option<&'a str>,
+    pub planned_tx_hash: Option<&'a str>,
+    pub source: &'a str,
+    pub reason: &'a str,
+    pub fail_index: Option<u64>,
+    pub fail_to: Option<&'a str>,
+    pub fail_selector: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredSimulationFailure {
+    pub opportunity_id: Option<String>,
+    pub candidate_id: Option<String>,
+    pub strategy: Option<String>,
+    pub planned_tx_hash: Option<String>,
+    pub source: String,
+    pub reason: String,
+    pub fail_index: Option<i64>,
+    pub fail_to: Option<String>,
+    pub fail_selector: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimulationFailRate {
+    pub failed: i64,
+    pub passed: i64,
+    pub attempted: i64,
+}
+
 fn to_i64(value: u64, label: &str) -> Result<i64, AppError> {
     i64::try_from(value).map_err(|e| {
         AppError::Initialization(format!(
@@ -767,6 +856,279 @@ impl Database {
         }
         Ok(out)
     }
+
+    pub async fn save_decoded_swap(&self, record: &DecodedSwapRecord<'_>) -> Result<(), AppError> {
+        let chain_id = to_i64(record.chain_id, "decoded_swaps.chain_id")?;
+        sqlx::query(
+            r#"
+            INSERT INTO decoded_swaps (
+                chain_id, opportunity_id, source, router, router_kind, path,
+                amount_in, min_out, recipient
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chain_id, opportunity_id, source) DO UPDATE SET
+                router=excluded.router,
+                router_kind=excluded.router_kind,
+                path=excluded.path,
+                amount_in=excluded.amount_in,
+                min_out=excluded.min_out,
+                recipient=excluded.recipient,
+                observed_at=CURRENT_TIMESTAMP
+            "#,
+        )
+        .bind(chain_id)
+        .bind(record.opportunity_id)
+        .bind(record.source)
+        .bind(record.router)
+        .bind(record.router_kind)
+        .bind(record.path)
+        .bind(record.amount_in)
+        .bind(record.min_out)
+        .bind(record.recipient)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Decoded swap upsert failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn save_planned_candidate(
+        &self,
+        record: &PlannedCandidateRecord<'_>,
+    ) -> Result<(), AppError> {
+        let chain_id = to_i64(record.chain_id, "planned_candidates.chain_id")?;
+        sqlx::query(
+            r#"
+            INSERT INTO planned_candidates (
+                candidate_id, chain_id, opportunity_id, source, target_token, plan_type,
+                funding_asset, size_wei, funding_headroom_wei, selected, rejected_reason,
+                planned_tx_hash, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(candidate_id) DO UPDATE SET
+                selected=excluded.selected,
+                rejected_reason=excluded.rejected_reason,
+                planned_tx_hash=COALESCE(excluded.planned_tx_hash, planned_candidates.planned_tx_hash),
+                status=excluded.status,
+                updated_at=CURRENT_TIMESTAMP
+            "#,
+        )
+        .bind(record.candidate_id)
+        .bind(chain_id)
+        .bind(record.opportunity_id)
+        .bind(record.source)
+        .bind(record.target_token)
+        .bind(record.plan_type)
+        .bind(record.funding_asset)
+        .bind(record.size_wei)
+        .bind(record.funding_headroom_wei)
+        .bind(record.selected)
+        .bind(record.rejected_reason)
+        .bind(record.planned_tx_hash)
+        .bind(record.status)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Planned candidate upsert failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn update_planned_candidate_status(
+        &self,
+        candidate_id: &str,
+        status: &str,
+        planned_tx_hash: Option<&str>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            UPDATE planned_candidates
+            SET status=?,
+                planned_tx_hash=COALESCE(?, planned_tx_hash),
+                updated_at=CURRENT_TIMESTAMP
+            WHERE candidate_id=?
+            "#,
+        )
+        .bind(status)
+        .bind(planned_tx_hash)
+        .bind(candidate_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            AppError::Initialization(format!("Planned candidate status update failed: {e}"))
+        })?;
+        Ok(())
+    }
+
+    pub async fn save_simulation_failure(
+        &self,
+        record: &SimulationFailureRecord<'_>,
+    ) -> Result<(), AppError> {
+        let chain_id = to_i64(record.chain_id, "simulation_failures.chain_id")?;
+        let fail_index = record
+            .fail_index
+            .map(|value| to_i64(value, "simulation_failures.fail_index"))
+            .transpose()?;
+        sqlx::query(
+            r#"
+            INSERT INTO simulation_failures (
+                chain_id, opportunity_id, candidate_id, strategy, planned_tx_hash,
+                source, reason, fail_index, fail_to, fail_selector
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(chain_id)
+        .bind(record.opportunity_id)
+        .bind(record.candidate_id)
+        .bind(record.strategy)
+        .bind(record.planned_tx_hash)
+        .bind(record.source)
+        .bind(record.reason)
+        .bind(fail_index)
+        .bind(record.fail_to)
+        .bind(record.fail_selector)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Simulation failure insert failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn decoded_swaps_for_opportunity(
+        &self,
+        chain_id: u64,
+        opportunity_id: &str,
+    ) -> Result<Vec<StoredDecodedSwap>, AppError> {
+        let chain_id = to_i64(chain_id, "decoded_swaps.chain_id")?;
+        let rows = sqlx::query(
+            r#"
+            SELECT opportunity_id, source, router, router_kind, path, amount_in, min_out, recipient
+            FROM decoded_swaps
+            WHERE chain_id=? AND opportunity_id=?
+            ORDER BY observed_at ASC
+            "#,
+        )
+        .bind(chain_id)
+        .bind(opportunity_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Decoded swap query failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| StoredDecodedSwap {
+                opportunity_id: row.get("opportunity_id"),
+                source: row.get("source"),
+                router: row.get("router"),
+                router_kind: row.get("router_kind"),
+                path: row.get("path"),
+                amount_in: row.get("amount_in"),
+                min_out: row.get("min_out"),
+                recipient: row.get("recipient"),
+            })
+            .collect())
+    }
+
+    pub async fn planned_candidates_for_opportunity(
+        &self,
+        chain_id: u64,
+        opportunity_id: &str,
+    ) -> Result<Vec<StoredPlannedCandidate>, AppError> {
+        let chain_id = to_i64(chain_id, "planned_candidates.chain_id")?;
+        let rows = sqlx::query(
+            r#"
+            SELECT candidate_id, opportunity_id, source, plan_type, size_wei, selected,
+                   rejected_reason, planned_tx_hash, status
+            FROM planned_candidates
+            WHERE chain_id=? AND opportunity_id=?
+            ORDER BY created_at ASC, candidate_id ASC
+            "#,
+        )
+        .bind(chain_id)
+        .bind(opportunity_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Planned candidate query failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| StoredPlannedCandidate {
+                candidate_id: row.get("candidate_id"),
+                opportunity_id: row.get("opportunity_id"),
+                source: row.get("source"),
+                plan_type: row.get("plan_type"),
+                size_wei: row.get("size_wei"),
+                selected: row.get("selected"),
+                rejected_reason: row.get("rejected_reason"),
+                planned_tx_hash: row.get("planned_tx_hash"),
+                status: row.get("status"),
+            })
+            .collect())
+    }
+
+    pub async fn simulation_failures_for_opportunity(
+        &self,
+        chain_id: u64,
+        opportunity_id: &str,
+    ) -> Result<Vec<StoredSimulationFailure>, AppError> {
+        let chain_id = to_i64(chain_id, "simulation_failures.chain_id")?;
+        let rows = sqlx::query(
+            r#"
+            SELECT opportunity_id, candidate_id, strategy, planned_tx_hash, source, reason,
+                   fail_index, fail_to, fail_selector
+            FROM simulation_failures
+            WHERE chain_id=? AND opportunity_id=?
+            ORDER BY created_at ASC, id ASC
+            "#,
+        )
+        .bind(chain_id)
+        .bind(opportunity_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Simulation failure query failed: {e}")))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| StoredSimulationFailure {
+                opportunity_id: row.get("opportunity_id"),
+                candidate_id: row.get("candidate_id"),
+                strategy: row.get("strategy"),
+                planned_tx_hash: row.get("planned_tx_hash"),
+                source: row.get("source"),
+                reason: row.get("reason"),
+                fail_index: row.get("fail_index"),
+                fail_to: row.get("fail_to"),
+                fail_selector: row.get("fail_selector"),
+            })
+            .collect())
+    }
+
+    pub async fn simulation_fail_rate(
+        &self,
+        chain_id: u64,
+    ) -> Result<SimulationFailRate, AppError> {
+        let chain_id = to_i64(chain_id, "simulation_failures.chain_id")?;
+        let failed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM simulation_failures WHERE chain_id=?")
+                .bind(chain_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| {
+                    AppError::Initialization(format!("Simulation failure count failed: {e}"))
+                })?;
+        let passed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM planned_candidates WHERE chain_id=? AND status='simulated'",
+        )
+        .bind(chain_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Initialization(format!("Simulated candidate count failed: {e}")))?;
+        Ok(SimulationFailRate {
+            failed,
+            passed,
+            attempted: failed.saturating_add(passed),
+        })
+    }
+
+    pub async fn settlement_count(&self, chain_id: u64) -> Result<i64, AppError> {
+        let chain_id = to_i64(chain_id, "settlements.chain_id")?;
+        sqlx::query_scalar("SELECT COUNT(*) FROM settlements WHERE chain_id=?")
+            .bind(chain_id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Initialization(format!("Settlement count failed: {e}")))
+    }
 }
 
 #[cfg(test)]
@@ -934,6 +1296,138 @@ mod tests {
             .await
             .expect("second reconcile");
         assert!(second.is_empty(), "settlement must not be reversed twice");
+    }
+
+    #[tokio::test]
+    async fn measurement_ledger_records_funnel_without_settlements() {
+        let db = Database::new("sqlite::memory:").await.expect("db");
+        db.save_decoded_swap(&DecodedSwapRecord {
+            chain_id: 1,
+            opportunity_id: "0xvictim",
+            source: "mempool",
+            router: "0xrouter",
+            router_kind: "V2Like",
+            path: "0xweth,0xtoken",
+            amount_in: "1000",
+            min_out: "900",
+            recipient: "0xuser",
+        })
+        .await
+        .expect("decoded swap");
+        db.save_planned_candidate(&PlannedCandidateRecord {
+            candidate_id: "1:0xvictim:mempool:own_capital:1000:0xtoken",
+            chain_id: 1,
+            opportunity_id: "0xvictim",
+            source: "mempool",
+            target_token: Some("0xtoken"),
+            plan_type: "own_capital",
+            funding_asset: None,
+            size_wei: "1000",
+            funding_headroom_wei: Some("50"),
+            selected: true,
+            rejected_reason: None,
+            planned_tx_hash: Some("0xplanned"),
+            status: "planned",
+        })
+        .await
+        .expect("planned candidate");
+        db.save_simulation_failure(&SimulationFailureRecord {
+            chain_id: 1,
+            opportunity_id: Some("0xvictim"),
+            candidate_id: Some("1:0xvictim:mempool:own_capital:1000:0xtoken"),
+            strategy: Some("strategy_v1"),
+            planned_tx_hash: Some("0xplanned"),
+            source: "mempool",
+            reason: "execution reverted: STF",
+            fail_index: Some(1),
+            fail_to: Some("0xrouter"),
+            fail_selector: Some("0x38ed1739"),
+        })
+        .await
+        .expect("simulation failure");
+        db.update_planned_candidate_status(
+            "1:0xvictim:mempool:own_capital:1000:0xtoken",
+            "simulation_failed",
+            Some("0xplanned"),
+        )
+        .await
+        .expect("candidate failed status");
+
+        db.save_planned_candidate(&PlannedCandidateRecord {
+            candidate_id: "1:0xother:mempool:own_capital:2000:0xtoken",
+            chain_id: 1,
+            opportunity_id: "0xother",
+            source: "mempool",
+            target_token: Some("0xtoken"),
+            plan_type: "own_capital",
+            funding_asset: None,
+            size_wei: "2000",
+            funding_headroom_wei: Some("10"),
+            selected: true,
+            rejected_reason: None,
+            planned_tx_hash: Some("0xpassed"),
+            status: "simulated",
+        })
+        .await
+        .expect("simulated candidate");
+        db.save_execution_estimate(&ExecutionEstimateRecord {
+            estimate_id: "1:strategy_v1:0xother",
+            chain_id: 1,
+            strategy: "strategy_v1",
+            opportunity_id: Some("0xother"),
+            planned_tx_hash: Some("0xpassed"),
+            settlement_token: "0xweth",
+            estimated_gross_wei: "30",
+            estimated_gas_wei: "5",
+            estimated_bribe_wei: "1",
+            estimated_flashloan_premium_wei: "0",
+            estimated_net_wei: "24",
+            simulation_block_number: Some(100),
+            simulation_block_hash: None,
+        })
+        .await
+        .expect("passed estimate");
+
+        let decoded = db
+            .decoded_swaps_for_opportunity(1, "0xvictim")
+            .await
+            .expect("decoded query");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].amount_in, "1000");
+        assert_eq!(decoded[0].path, "0xweth,0xtoken");
+        assert_eq!(decoded[0].source, "mempool");
+
+        let candidates = db
+            .planned_candidates_for_opportunity(1, "0xvictim")
+            .await
+            .expect("candidate query");
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].selected);
+        assert_eq!(candidates[0].status, "simulation_failed");
+        assert_eq!(candidates[0].planned_tx_hash.as_deref(), Some("0xplanned"));
+
+        let failures = db
+            .simulation_failures_for_opportunity(1, "0xvictim")
+            .await
+            .expect("failure query");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].reason, "execution reverted: STF");
+        assert_eq!(failures[0].fail_selector.as_deref(), Some("0x38ed1739"));
+
+        let rate = db.simulation_fail_rate(1).await.expect("fail rate");
+        assert_eq!(
+            rate,
+            SimulationFailRate {
+                failed: 1,
+                passed: 1,
+                attempted: 2,
+            }
+        );
+        assert_eq!(
+            db.settlement_count(1).await.expect("settlement count"),
+            0,
+            "shadow measurement must not invent realized settlements"
+        );
     }
 }
 
