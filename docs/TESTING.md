@@ -1,75 +1,51 @@
-# Testing & Verification Guide 🧪
+# Testing and Verification
 
-This document outlines testing methodologies, unit testing, integration tests, and local simulation workflows for `oxidity-searcher`.
+The Rust crate uses edition 2024. Use a current stable toolchain plus `pkg-config` and `libssl-dev`.
 
----
-
-## Running the Complete Test Suite
-
-`oxidity-searcher` includes over 260 unit, integration, and RPC compatibility tests covering strategy logic, mathematical solvers, graph search, and risk controls.
-
-Run the entire test suite in release mode:
+## CI commands
 
 ```bash
-cargo test --release
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked --all-targets --all-features
 ```
 
-### Running Specific Module Test Suites
+These commands compile and run offline tests. They do not start a node, submit bundles, or measure profit.
 
-To run tests for a specific strategy or subsystem:
+## What the suite does and does not prove
 
-* **Strategy & Ingestion Handlers**:
-  ```bash
-  cargo test --release strategy::ingest
-  ```
-* **Execution Planner & Trade Sizing Math**:
-  ```bash
-  cargo test --release strategy::planning
-  ```
-* **Simulation & EVM Safety Filters**:
-  ```bash
-  cargo test --release strategy::simulation
-  ```
-* **Risk & Circuit Breaker Guards**:
-  ```bash
-  cargo test --release strategy::risk
-  ```
+Useful coverage includes config loading, decoder and planner unit tests, simulation helpers, migration lint, and Foundry executor tests.
 
----
+Removed from this tree: integration files that only asserted local constants, such as checking that a three-string list has length 3 or that a `HashSet` insert is visible. Those files did not exercise the engine.
 
-## Mainnet Shadow Mode Testing
+JIT liquidity and bot-trapping handlers are stubs. Unit tests now assert that `try_jit_liquidity` returns no submission. That is a truth check, not a strategy-quality claim.
 
-Shadow Mode allows testing against live Mainnet mempool transactions without sending real transactions to the blockchain or spending ETH.
+Two tests in `tests/flashloan_build.rs` are ignored unless staging mainnet env vars are set. Do not run them as part of first boot.
 
-### How to Run Shadow Mode
+## Shadow mode
 
 ```bash
-CHAINS=1 target/release/oxidity-searcher --config config.toml --shadow-mode
+cp .env.example .env
+cp config.example.toml config.toml
+# fill required wallet placeholders in .env
+cargo build --release
+target/release/oxidity-searcher --config config.toml --print-effective-config
+target/release/oxidity-searcher --config config.toml --shadow-mode
 ```
 
-### What Happens in Shadow Mode
-
-1. Streams live pending transactions from your local Reth node (`http://127.0.0.1:8545`).
-2. Decodes multi-DEX interactions and calculates optimal trade sizing ($S^*$).
-3. Pre-simulates execution against local state via `eth_simulateV1`.
-4. Saves verified $P\&L$ estimates to `oxidity_searcher.db` (`execution_estimates` table).
-5. **Skips RPC submission** to block builders.
-
-### Inspecting Shadow Mode Database Results
-
-You can query verified $P\&L$ records using `sqlite3`:
+Shadow mode needs a local node. After a run, inspect SQLite estimates only as a starting point:
 
 ```bash
 sqlite3 oxidity_searcher.db "SELECT * FROM execution_estimates ORDER BY created_at DESC LIMIT 10;"
 ```
 
----
+The next proof is whether those estimates correspond to profit on later realized state. A successful start is not that proof.
 
-## Code Quality & Linting
-
-Ensure code meets compiler and linter standards:
+## Contract tests
 
 ```bash
-cargo fmt --check
-cargo clippy --release -- -D warnings
+forge test
 ```
+
+Executor source: `data/UnifiedHardenedExecutor.sol`.

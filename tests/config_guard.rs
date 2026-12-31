@@ -62,6 +62,7 @@ fn no_committed_hex_keys_in_configs() {
         "config.toml".to_string(),
         "config.prod.toml".to_string(),
         "config.dev.toml".to_string(),
+        "config.example.toml".to_string(),
         ".env.example".to_string(),
     ];
 

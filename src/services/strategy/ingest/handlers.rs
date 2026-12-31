@@ -857,7 +857,6 @@ impl StrategyExecutor {
 
     pub(in crate::services::strategy) async fn try_jit_liquidity(
         &self,
-        _tx: &Transaction,
         observed: &ObservedSwap,
         _received_at: std::time::Instant,
     ) -> Result<Option<String>, AppError> {
@@ -1807,9 +1806,7 @@ impl StrategyExecutor {
 
         if observed_swap.router_kind == RouterKind::V3Like
             && observed_swap.amount_in >= U256::from(1_000_000_000_000_000_000u64)
-            && let Some(submitted) = self
-                .try_jit_liquidity(tx, &observed_swap, received_at)
-                .await?
+            && let Some(submitted) = self.try_jit_liquidity(&observed_swap, received_at).await?
         {
             return Ok(Some(submitted));
         }
@@ -3836,5 +3833,91 @@ mod tests {
 
         // 500k main gas with 5% headroom; no extra flashloan overhead should be added.
         assert_eq!(planned, 525_000);
+    }
+
+    fn sample_swap(router_kind: RouterKind, amount_in: U256, min_out: U256) -> ObservedSwap {
+        ObservedSwap {
+            router: Address::repeat_byte(0x11),
+            path: vec![Address::repeat_byte(0x22), Address::repeat_byte(0x33)],
+            v3_fees: if router_kind == RouterKind::V3Like {
+                vec![3000]
+            } else {
+                Vec::new()
+            },
+            v3_path: None,
+            v4_path: Vec::new(),
+            amount_in,
+            min_out,
+            recipient: Address::ZERO,
+            router_kind,
+        }
+    }
+
+    #[tokio::test]
+    async fn jit_liquidity_stub_returns_none_for_large_v3_swap() {
+        let executor = dummy_executor_for_tests().await;
+        let observed = sample_swap(
+            RouterKind::V3Like,
+            U256::from(10_000_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+
+        let submitted = executor
+            .try_jit_liquidity(&observed, std::time::Instant::now())
+            .await
+            .expect("jit stub should not error");
+
+        assert!(
+            submitted.is_none(),
+            "JIT handler is a stub and must not submit"
+        );
+    }
+
+    #[tokio::test]
+    async fn jit_liquidity_stub_skips_small_or_non_v3_swaps() {
+        let executor = dummy_executor_for_tests().await;
+        let small_v3 = sample_swap(
+            RouterKind::V3Like,
+            U256::from(100_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+        let large_v2 = sample_swap(
+            RouterKind::V2Like,
+            U256::from(10_000_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+
+        assert!(
+            executor
+                .try_jit_liquidity(&small_v3, std::time::Instant::now())
+                .await
+                .expect("small jit candidate")
+                .is_none()
+        );
+        assert!(
+            executor
+                .try_jit_liquidity(&large_v2, std::time::Instant::now())
+                .await
+                .expect("v2 jit candidate")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn unguarded_competitor_swap_detects_near_zero_min_out() {
+        let executor = dummy_executor_for_tests().await;
+        let unguarded = sample_swap(
+            RouterKind::V2Like,
+            U256::from(5_000_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+        let guarded = sample_swap(
+            RouterKind::V2Like,
+            U256::from(5_000_000_000_000_000_000u64),
+            U256::from(10_000u64),
+        );
+
+        assert!(executor.is_unguarded_competitor_swap(&unguarded));
+        assert!(!executor.is_unguarded_competitor_swap(&guarded));
     }
 }

@@ -1,47 +1,26 @@
-# Contributing to Oxidity Searcher 🤝
+# Contributing
 
-Thank you for your interest in contributing to **Oxidity Searcher**! As a high-performance, low-latency MEV searcher, maintaining code safety, performance, and mathematical rigor is paramount.
+This repository is a personal Ethereum mainnet searcher. Keep changes truthful: document only behavior the code actually runs, and do not add unfinished strategy claims.
 
----
+## Checks
 
-## Code of Conduct & Guidelines
-
-1. **Safety First**: MEV code handles financial transactions. All code edits must preserve strict zero-loss safety guarantees (`eth_simulateV1` pre-simulation filters, circuit breakers, and toxic token checks).
-2. **Performance Constraints**: Avoid blocking calls or unnecessary allocations on main event loops. Use Tokio tasks and async worker queues.
-3. **No Breaking API Contracts**: Ensure changes to function signatures or struct fields are updated across all caller sites and unit tests.
-4. **Zero Compiler Warnings**: All code must compile cleanly with `cargo build --release` without generating compiler or lint warnings.
-
----
-
-## Development Workflow
-
-### 1. Fork & Branch
+Use the same commands as CI:
 
 ```bash
-git checkout -b feature/your-feature-name
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-targets --all-features
+cargo check --workspace --all-targets --locked
 ```
 
-### 2. Code Formatting & Linting
+The crate uses edition 2024, so the toolchain must be new enough to compile that edition.
 
-Format your code using standard Rust formatting rules:
+## Tests
 
-```bash
-cargo fmt --all
-cargo clippy --release -- -D warnings
-```
+Add tests that call the engine, decoder, planner, or config loader. Do not add tests that only restate local constants, and do not add coverage-padding loops.
 
-### 3. Running the Test Suite
+Do not add or enable sandwich, front-run, or other new trading strategies unless that work is explicitly requested.
 
-Before submitting a Pull Request, verify that all 260+ unit and integration tests pass:
+## Secrets
 
-```bash
-cargo test --release
-```
-
----
-
-## Pull Request Guidelines
-
-* Provide a clear summary of changes and rationale in your Pull Request description.
-* Include unit tests for any new strategy, math solver, or RPC client integration.
-* Ensure all existing tests in `cargo test --release` pass cleanly.
+Never commit `.env`, `config.toml`, private keys, or live RPC credentials. `.env.example` and `config.example.toml` must stay placeholder-only.

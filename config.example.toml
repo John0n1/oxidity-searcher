@@ -1,0 +1,45 @@
+# Non-secret example. Copy to config.toml for a local shadow-mode boot.
+# Secrets and node URLs belong in .env, not in this file.
+# config.toml is gitignored. Do not put real wallet keys here.
+
+# THIS_ACTIVE is only used when auto-detecting config.*.toml files.
+# Leave it unset or false so this example is not selected automatically.
+THIS_ACTIVE = false
+
+debug = false
+shadow_mode = true
+chains = [1]
+log_level = "info"
+strategy_enabled = true
+strategy_workers = 8
+
+# Default simulation backend in code is debug_tracecall.
+# Accepted names include debug_tracecall, eth_simulate, and eth_call.
+simulation_backend = "debug_tracecall"
+max_gas_price_gwei = 100
+
+database_url = "sqlite://oxidity_searcher.db"
+data_dir = "data"
+
+# Flash liquidity stays off until an executor is deployed and configured.
+flashloan_enabled = false
+flashloan_provider = "auto,aavev3,balancer"
+
+# Existing runtime flag. Code default is true when unset.
+# This example leaves observation-first boot without turning on new strategies.
+sandwich_attacks_enabled = false
+
+mev_share_enabled = true
+mev_share_stream_url = "https://mev-share.flashbots.net"
+flashbots_relay_url = "https://relay.flashbots.net"
+
+rpc_capability_strict = true
+allow_non_wrapped_swaps = true
+router_discovery_enabled = true
+router_discovery_auto_allow = false
+
+[http_providers]
+1 = "http://127.0.0.1:8545"
+
+[websocket_providers]
+1 = "ws://127.0.0.1:8546"

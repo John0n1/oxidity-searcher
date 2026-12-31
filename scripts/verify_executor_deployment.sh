@@ -6,12 +6,29 @@ if [[ $# -ne 5 ]]; then
   exit 2
 fi
 
+resolve_cast() {
+  if [[ -n "${CAST_BIN:-}" ]]; then
+    printf '%s\n' "$CAST_BIN"
+    return
+  fi
+  if command -v cast >/dev/null 2>&1; then
+    command -v cast
+    return
+  fi
+  if [[ -x "${HOME}/.foundry/bin/cast" ]]; then
+    printf '%s\n' "${HOME}/.foundry/bin/cast"
+    return
+  fi
+  printf 'cast not found; install Foundry or set CAST_BIN\n' >&2
+  exit 1
+}
+
 rpc_url=$1
 executor=$2
 expected_owner=$3
 expected_weth=$4
 expected_vault=$5
-cast_bin=${CAST_BIN:-/home/john/.foundry/bin/cast}
+cast_bin=$(resolve_cast)
 
 code=$($cast_bin code "$executor" --rpc-url "$rpc_url")
 if [[ "$code" == "0x" ]]; then
