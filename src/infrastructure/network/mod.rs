@@ -13,4 +13,6 @@ pub use pricing::price_feed;
 pub mod liquidity;
 pub use liquidity::reserves;
 
+pub mod failover;
 pub mod provider;
+pub mod registry_rpc;

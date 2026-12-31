@@ -34,6 +34,9 @@ mev_share_stream_url = "https://mev-share.flashbots.net"
 flashbots_relay_url = "https://relay.flashbots.net"
 
 rpc_capability_strict = true
+# Leave false for a local-node boot. Set true while the local node is still syncing.
+rpc_registry_failover = false
+rpc_skip_localhost = true
 allow_non_wrapped_swaps = true
 router_discovery_enabled = true
 router_discovery_auto_allow = false

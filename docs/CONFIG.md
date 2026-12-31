@@ -50,6 +50,8 @@ WEBSOCKET_PROVIDER_1=ws://127.0.0.1:8546
 
 `HTTP_PROVIDER_1` is preferred over `HTTP_PROVIDER` for chain 1. The same pattern applies to websocket and IPC.
 
+While a local node is still syncing, set `rpc_registry_failover = true` or `RPC_REGISTRY_FAILOVER=true`. The searcher then loads Ethereum `httpRpcs` and `wsRpcs` from `data/global_data.json` `wallet_registry`. `rpc_skip_localhost` defaults to true and drops loopback URLs. On RPC transport failure or rate limit, HTTP calls move to the next registry endpoint and wrap back to the first. Websocket connect tries the registry list in order. Local IPC still wins when configured.
+
 ## Shadow mode and dry-run
 
 Observation without broadcast:

@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT
+// SPDX-FileCopyrightText: 2026 ® John Hauger Mitander <john@oxidity.io>
+
+use crate::infrastructure::network::registry_rpc::redact_rpc_url;
+use alloy_json_rpc::{RequestPacket, ResponsePacket};
+use alloy_transport::{TransportError, TransportFut};
+use alloy_transport_http::Http;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+use tower::Service;
+
+#[derive(Clone)]
+struct FailoverEndpoint {
+    url: String,
+    client: Http<reqwest::Client>,
+}
+
+/// Sequential HTTP JSON-RPC failover. On transport failure or rate limit, the
+/// next registry endpoint is tried, wrapping back to the first.
+#[derive(Clone)]
+pub struct FailoverHttp {
+    endpoints: Arc<Vec<FailoverEndpoint>>,
+    index: Arc<AtomicUsize>,
+}
+
+impl FailoverHttp {
+    pub fn new(endpoints: Vec<(String, Http<reqwest::Client>)>) -> Result<Self, String> {
+        if endpoints.is_empty() {
+            return Err("RPC failover requires at least one HTTP endpoint".into());
+        }
+        Ok(Self {
+            endpoints: Arc::new(
+                endpoints
+                    .into_iter()
+                    .map(|(url, client)| FailoverEndpoint { url, client })
+                    .collect(),
+            ),
+            index: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn current_url(&self) -> String {
+        let idx = self.index.load(Ordering::Relaxed) % self.endpoints.len();
+        self.endpoints[idx].url.clone()
+    }
+
+    async fn dispatch(&self, req: RequestPacket) -> Result<ResponsePacket, TransportError> {
+        let len = self.endpoints.len();
+        let start = self.index.load(Ordering::Relaxed) % len;
+        let mut last_transport_error: Option<TransportError> = None;
+        let mut last_rate_limited: Option<ResponsePacket> = None;
+
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let endpoint = &self.endpoints[idx];
+            let mut client = endpoint.client.clone();
+            match client.call(req.clone()).await {
+                Ok(packet) if packet_should_failover(&packet) => {
+                    tracing::warn!(
+                        target: "rpc",
+                        endpoint = %redact_rpc_url(&endpoint.url),
+                        error = %packet_error_summary(&packet),
+                        "RPC rate-limited or unavailable; trying next registry endpoint"
+                    );
+                    last_rate_limited = Some(packet);
+                    self.advance_from(idx);
+                }
+                Ok(packet) => {
+                    if idx != start {
+                        tracing::info!(
+                            target: "rpc",
+                            endpoint = %redact_rpc_url(&endpoint.url),
+                            "RPC failover succeeded"
+                        );
+                    }
+                    self.index.store(idx, Ordering::Relaxed);
+                    return Ok(packet);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "rpc",
+                        endpoint = %redact_rpc_url(&endpoint.url),
+                        error = %err,
+                        "RPC request failed; trying next registry endpoint"
+                    );
+                    last_transport_error = Some(err);
+                    self.advance_from(idx);
+                }
+            }
+        }
+
+        if let Some(packet) = last_rate_limited {
+            return Ok(packet);
+        }
+        Err(last_transport_error.unwrap_or_else(|| {
+            alloy_transport::TransportErrorKind::custom_str("all registry RPC endpoints failed")
+        }))
+    }
+
+    fn advance_from(&self, idx: usize) {
+        let next = (idx + 1) % self.endpoints.len();
+        self.index.store(next, Ordering::Relaxed);
+    }
+}
+
+impl Service<RequestPacket> for FailoverHttp {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        let this = self.clone();
+        Box::pin(async move { this.dispatch(req).await })
+    }
+}
+
+pub fn packet_should_failover(packet: &ResponsePacket) -> bool {
+    packet
+        .iter_errors()
+        .any(|err| rpc_error_should_failover(err.code, err.message.as_ref()))
+}
+
+pub fn rpc_error_should_failover(code: i64, message: &str) -> bool {
+    if code == 3 {
+        return false;
+    }
+    if matches!(code, -32005 | 429 | -32016) {
+        return true;
+    }
+    let msg = message.to_ascii_lowercase();
+    msg.contains("rate limit")
+        || msg.contains("too many requests")
+        || msg.contains("limit exceeded")
+        || msg.contains("429")
+        || msg.contains("timeout")
+        || msg.contains("temporarily unavailable")
+        || msg.contains("does not exist/is not available")
+        || msg.contains("method not found")
+        || msg.contains("unauthorized")
+        || msg.contains("invalid api key")
+        || msg.contains("forbidden")
+        || msg.contains("api key")
+}
+
+fn packet_error_summary(packet: &ResponsePacket) -> String {
+    packet
+        .as_error()
+        .map(|err| format!("code={} message={}", err.code, err.message))
+        .unwrap_or_else(|| "unknown rpc error".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_json_rpc::{Id, Response, ResponsePayload};
+    use alloy_transport_http::Http;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    #[test]
+    fn execution_reverts_do_not_fail_over() {
+        assert!(!rpc_error_should_failover(3, "execution reverted"));
+        assert!(rpc_error_should_failover(
+            -32005,
+            "Rate limit exceeded. To obtain higher limits, please request a personal token"
+        ));
+        assert!(rpc_error_should_failover(
+            -32601,
+            "the method debug_traceCall does not exist/is not available"
+        ));
+    }
+
+    fn error_packet(code: i64, message: &str) -> ResponsePacket {
+        ResponsePacket::Single(Response {
+            id: Id::Number(1),
+            payload: ResponsePayload::Failure(alloy_json_rpc::ErrorPayload {
+                code,
+                message: message.to_string().into(),
+                data: None,
+            }),
+        })
+    }
+
+    #[test]
+    fn packet_classifier_matches_publicnode_rate_limit() {
+        let packet = error_packet(-32005, "Rate limit exceeded");
+        assert!(packet_should_failover(&packet));
+        let revert = error_packet(3, "execution reverted");
+        assert!(!packet_should_failover(&revert));
+    }
+
+    async fn spawn_rpc_server(body: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn rate_limit_moves_to_next_endpoint_and_wraps() {
+        let limited = spawn_rpc_server(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"Rate limit exceeded"}}"#,
+        )
+        .await;
+        let healthy = spawn_rpc_server(r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#).await;
+
+        let endpoints = vec![
+            (
+                limited.clone(),
+                Http::new(Url::parse(&limited).expect("limited url")),
+            ),
+            (
+                healthy.clone(),
+                Http::new(Url::parse(&healthy).expect("healthy url")),
+            ),
+        ];
+        let mut failover = FailoverHttp::new(endpoints).expect("failover");
+        let req = alloy_json_rpc::RequestPacket::Single(
+            alloy_json_rpc::Request::new("eth_chainId", Id::Number(1), ())
+                .serialize()
+                .expect("serialize"),
+        );
+        let response = failover.call(req).await.expect("response");
+        assert!(response.is_success(), "expected healthy endpoint to answer");
+        assert_eq!(failover.current_url(), healthy);
+
+        let raw = match response {
+            ResponsePacket::Single(resp) => match resp.payload {
+                ResponsePayload::Success(value) => value.get().to_string(),
+                other => panic!("unexpected payload {other:?}"),
+            },
+            ResponsePacket::Batch(_) => panic!("unexpected batch"),
+        };
+        assert_eq!(raw, "\"0x1\"");
+    }
+}

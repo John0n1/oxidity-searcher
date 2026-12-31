@@ -18,7 +18,12 @@ use oxidity_searcher::infrastructure::data::token_manager::TokenManager;
 use oxidity_searcher::infrastructure::network::gas::GasOracle;
 use oxidity_searcher::infrastructure::network::nonce::NonceManager;
 use oxidity_searcher::infrastructure::network::price_feed::PriceFeed;
-use oxidity_searcher::infrastructure::network::provider::ConnectionFactory;
+use oxidity_searcher::infrastructure::network::provider::{
+    ConnectionFactory, HttpProvider, WsProvider,
+};
+use oxidity_searcher::infrastructure::network::registry_rpc::{
+    is_loopback_url, load_registry_rpcs, normalize_rpc_list, redact_rpc_url,
+};
 use oxidity_searcher::services::strategy::engine::{Engine, EngineConfig};
 use oxidity_searcher::services::strategy::portfolio::PortfolioManager;
 use oxidity_searcher::services::strategy::router_discovery::{
@@ -29,6 +34,7 @@ use oxidity_searcher::services::strategy::simulation::{SimulationBackend, Simula
 use oxidity_searcher::services::strategy::strategy::{AllowlistCategory, classify_allowlist_entry};
 use serde_json::json;
 use std::collections::HashMap;
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -245,10 +251,15 @@ async fn main() -> Result<(), AppError> {
         .map_err(|e| AppError::Initialization(format!("relay HTTP client init failed: {e}")))?;
 
     for chain_id in chains.iter().copied() {
-        let http_provider_url = settings.get_http_provider(chain_id)?;
         let provider_jwt_secret_path = settings.get_provider_jwt_secret_path(chain_id);
         let ipc_provider = settings.get_ipc_provider(chain_id);
-        let (websocket_provider, http_provider) = if let Some(ipc_provider) = ipc_provider {
+        let failover_enabled = settings.rpc_registry_failover_enabled();
+        let skip_localhost = settings.rpc_skip_localhost_enabled();
+        let (websocket_provider, http_provider, discovery_http_url) = if failover_enabled
+            && ipc_provider.is_none()
+        {
+            connect_registry_failover(&settings, chain_id, skip_localhost).await?
+        } else if let Some(ipc_provider) = ipc_provider {
             let ipc = ConnectionFactory::ipc(&ipc_provider).await.map_err(|e| {
                 AppError::Connection(format!(
                     "IPC required for chain {chain_id} at {ipc_provider} but failed: {e}"
@@ -263,7 +274,7 @@ async fn main() -> Result<(), AppError> {
                 }),
                 Err(_) => ipc.clone(),
             };
-            (websocket_provider, ipc)
+            (websocket_provider, ipc, Some(ipc_provider))
         } else {
             let websocket_provider_url = match settings.get_websocket_provider(chain_id) {
                 Ok(url) => Some(url),
@@ -277,13 +288,15 @@ async fn main() -> Result<(), AppError> {
                     None
                 }
             };
-            ConnectionFactory::preferred(
+            let http_provider_url = settings.get_http_provider(chain_id)?;
+            let providers = ConnectionFactory::preferred(
                 None,
                 websocket_provider_url.as_deref(),
                 &http_provider_url,
                 provider_jwt_secret_path.as_deref(),
             )
-            .await?
+            .await?;
+            (providers.0, providers.1, Some(http_provider_url))
         };
 
         let connected_chain_id: u64 = http_provider
@@ -408,7 +421,7 @@ async fn main() -> Result<(), AppError> {
                 chain_id,
                 allowlist: router_allowlist.clone(),
                 db: db.clone(),
-                http_provider: Some(http_provider_url.clone()),
+                http_provider: discovery_http_url.clone(),
                 etherscan_api_key: settings.etherscan_api_key_value(),
                 enabled: settings.router_discovery_enabled,
                 auto_allow: settings.router_discovery_auto_allow,
@@ -521,6 +534,73 @@ async fn main() -> Result<(), AppError> {
         res?;
     }
     Ok(())
+}
+
+async fn connect_registry_failover(
+    settings: &GlobalSettings,
+    chain_id: u64,
+    skip_localhost: bool,
+) -> Result<(WsProvider, HttpProvider, Option<String>), AppError> {
+    let registry_path = settings.global_data_file()?;
+    let lists = load_registry_rpcs(Path::new(&registry_path), chain_id, skip_localhost)?;
+
+    let mut http_urls = lists.http;
+    if let Ok(configured) = settings.get_http_provider(chain_id)
+        && !(skip_localhost && is_loopback_url(&configured))
+    {
+        http_urls.retain(|url| url != &configured);
+        http_urls.insert(0, configured);
+    }
+    http_urls = normalize_rpc_list(http_urls, &["http", "https"], skip_localhost);
+    if http_urls.is_empty() {
+        return Err(AppError::Config(format!(
+            "RPC registry failover found no HTTP endpoints for chain {chain_id}"
+        )));
+    }
+
+    let mut ws_urls = lists.websocket;
+    if let Ok(configured) = settings.get_websocket_provider(chain_id)
+        && !(skip_localhost && is_loopback_url(&configured))
+    {
+        ws_urls.retain(|url| url != &configured);
+        ws_urls.insert(0, configured);
+    }
+    ws_urls = normalize_rpc_list(ws_urls, &["ws", "wss"], skip_localhost);
+
+    tracing::info!(
+        target: "rpc",
+        chain_id,
+        http_endpoints = http_urls.len(),
+        ws_endpoints = ws_urls.len(),
+        skip_localhost,
+        first_http = %redact_rpc_url(&http_urls[0]),
+        "Loaded wallet_registry RPC failover lists"
+    );
+
+    let discovery_http_url = http_urls.first().cloned();
+    let http_provider = ConnectionFactory::http_failover(&http_urls)?;
+    let websocket_provider = if ws_urls.is_empty() {
+        tracing::warn!(
+            target: "rpc",
+            chain_id,
+            "No registry websocket endpoints; streaming will use HTTP polling"
+        );
+        http_provider.clone()
+    } else {
+        match ConnectionFactory::ws_first(&ws_urls, None).await {
+            Ok((provider, _)) => provider,
+            Err(e) => {
+                tracing::warn!(
+                    target: "rpc",
+                    chain_id,
+                    error = %e,
+                    "All registry websockets failed; streaming will use HTTP polling"
+                );
+                http_provider.clone()
+            }
+        }
+    };
+    Ok((websocket_provider, http_provider, discovery_http_url))
 }
 
 #[cfg(test)]

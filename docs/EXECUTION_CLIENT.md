@@ -45,3 +45,5 @@ curl -X POST http://127.0.0.1:8545 \
 ```
 
 A synced local node is required before shadow mode can observe mainnet flow. Starting the searcher against a missing node is not a profit test.
+
+If the local node is still syncing, enable `rpc_registry_failover` and keep shadow mode on. The runtime then uses the Ethereum RPC lists in `data/global_data.json` `wallet_registry`, skips localhost, and moves to the next endpoint when one fails or rate-limits. Switch back to the local node after it is synced. Public endpoints remain a poor fit for pending-transaction visibility and simulation latency.

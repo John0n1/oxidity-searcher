@@ -6,7 +6,7 @@
     "chainlink_feeds": "Raw feed candidates. Each entry uses base, quote, chainId, and address; optional descriptive fields are ignored by Rust. Runtime filters by chain, validates EVM addresses, resolves conflicts against canonical address_registry feeds, and selects one preferred quote per base.",
     "executor_abi": "Direct standard JSON ABI array for UnifiedHardenedExecutor. Rust requires parity with data/UnifiedHardenedExecutor_abi.json when both sources exist.",
     "tokenlist": "Token metadata. Keys: symbol, name, decimals, tags, addresses (chain-id or ecosystem key to address), and optional coingecko_id/logo. Rust consumes numeric chain IDs, keys tokens by chain+address, and preserves the first definition.",
-    "wallet_registry": "Wallet/UI chain metadata. It is retained for shared tooling but is not consumed by the Rust searcher runtime; runtime RPC endpoints come from config/environment.",
+    "wallet_registry": "Wallet/UI chain metadata. When rpc_registry_failover is enabled, the searcher reads chain httpRpcs and wsRpcs from this section and fails over across that list. Otherwise runtime RPC endpoints come from config/environment.",
     "pairs": "V2-compatible pools. Keys: pair, token0, token1; optional dex, factory, fee_bps, and chain_id. Missing chain_id means Ethereum mainnet. Multiple unique pool addresses for the same token pair are valid and retained.",
     "pool_index": "Curated V3/V4/Balancer/Curve pools. Records retain metrics and rejection reasons; pool_index_meta records the policy/provenance of the last refresh. Rust runtime consumes only eligible=true entries and revalidates protocol identity on-chain."
   },
