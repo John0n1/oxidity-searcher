@@ -2,16 +2,25 @@
 set -euo pipefail
 
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-forge_bin=${FORGE_BIN:-$(command -v forge || true)}
-if [[ -z "$forge_bin" ]]; then
-  fallback_forge="/home/${USER}/.foundry/bin/forge"
-  if [[ -x "$fallback_forge" ]]; then
-    forge_bin="$fallback_forge"
-  else
-    printf 'forge not found; install Foundry or set FORGE_BIN\n' >&2
-    exit 1
+
+resolve_forge() {
+  if [[ -n "${FORGE_BIN:-}" ]]; then
+    printf '%s\n' "$FORGE_BIN"
+    return
   fi
-fi
+  if command -v forge >/dev/null 2>&1; then
+    command -v forge
+    return
+  fi
+  if [[ -x "${HOME}/.foundry/bin/forge" ]]; then
+    printf '%s\n' "${HOME}/.foundry/bin/forge"
+    return
+  fi
+  printf 'forge not found; install Foundry or set FORGE_BIN\n' >&2
+  exit 1
+}
+
+forge_bin=$(resolve_forge)
 
 cd "$repo_dir"
 "$forge_bin" build --force >/dev/null

@@ -1622,7 +1622,7 @@ impl StrategyExecutor {
                     executor
                         .stats
                         .ingest_queue_depth
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                             Some(v.saturating_sub(1))
                         })
                         .ok();

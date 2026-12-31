@@ -1,83 +1,55 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # SPDX-FileCopyrightText: 2026 ® John Hauger Mitander <john@oxidity.io>
-# ==============================================================================
-# Oxidity Searcher - Full Production Launcher Script
-# ==============================================================================
+# Shadow-first launcher. Live broadcast requires OXIDITY_ALLOW_LIVE=true.
 
 set -euo pipefail
 
-# ANSI Color Definitions
-BOLD='\033[1;37m'
-CYAN='\033[1;36m'
-GREEN='\033[1;32m'
-YELLOW='\033[1;33m'
-RED='\033[1;31m'
-MAGENTA='\033[1;35m'
-RESET='\033[0m'
-
-echo -e "${CYAN}=============================================================================="${RESET}
-echo -e "${BOLD}${MAGENTA}       🚀 OXIDITY SEARCHER - FULL PRODUCTION ENGINE LAUNCHER 🚀${RESET}"
-echo -e "${CYAN}=============================================================================="${RESET}
-
-# 1. Environment File Check
-if [ -f ".env" ]; then
-    echo -e "${GREEN}[+] Loading environment variables from .env...${RESET}"
-    set -a
-    source .env
-    set +a
+if [[ -f ".env" ]]; then
+  set -a
+  # shellcheck disable=SC1091
+  source .env
+  set +a
 else
-    echo -e "${RED}[!] Error: .env file not found! Please copy .env.example to .env and configure keys.${RESET}"
-    exit 1
+  printf 'Error: .env not found. Copy .env.example to .env and fill placeholders.\n' >&2
+  exit 1
 fi
 
-# 2. Key Verification
-echo -e "${CYAN}[*] Verifying production environment configuration...${RESET}"
-
-if [ -z "${OXIDITY_WALLET_PRIVATE_KEY:-}" ] || [ "${OXIDITY_WALLET_PRIVATE_KEY}" == "0x0000000000000000000000000000000000000000000000000000000000000000" ]; then
-    echo -e "${RED}[!] Error: OXIDITY_WALLET_PRIVATE_KEY is missing or unconfigured in .env!${RESET}"
-    exit 1
+if [[ -z "${OXIDITY_WALLET_PRIVATE_KEY:-}" || "${OXIDITY_WALLET_PRIVATE_KEY}" == "replace_me" ]]; then
+  printf 'Error: OXIDITY_WALLET_PRIVATE_KEY is missing or still a placeholder.\n' >&2
+  exit 1
 fi
 
-if [ -z "${OXIDITY_FLASHLOAN_CONTRACT_ADDRESS:-}" ] || [ "${OXIDITY_FLASHLOAN_CONTRACT_ADDRESS}" == "0x0000000000000000000000000000000000000000" ]; then
-    echo -e "${YELLOW}[!] Warning: OXIDITY_FLASHLOAN_CONTRACT_ADDRESS is not set to a deployed contract address.${RESET}"
-    echo -e "${YELLOW}    Flashloans will use EOA fallback until executor contract is deployed.${RESET}"
+if [[ -z "${OXIDITY_WALLET_ADDRESS:-}" || "${OXIDITY_WALLET_ADDRESS}" == "0x0000000000000000000000000000000000000000" ]]; then
+  printf 'Error: OXIDITY_WALLET_ADDRESS is missing or still the zero placeholder.\n' >&2
+  exit 1
 fi
 
-# 3. Check Local Reth Node Connection
-RPC_URL="${MAINNET_RPC_URL:-http://127.0.0.1:8545}"
-echo -e "${CYAN}[*] Checking local Reth node connection at ${RPC_URL}...${RESET}"
+rpc_url="${HTTP_PROVIDER_1:-${HTTP_PROVIDER:-http://127.0.0.1:8545}}"
+printf 'Checking local node HTTP RPC at %s...\n' "$rpc_url"
 
-if curl -s -X POST "${RPC_URL}" -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' > /dev/null; then
-    BLOCK_HEX=$(curl -s -X POST "${RPC_URL}" -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' | grep -o '"result":"[^"]*"' | cut -d'"' -f4)
-    BLOCK_NUM=$((BLOCK_HEX))
-    echo -e "${GREEN}[+] Local Reth node connected! Sync height: Block #${BLOCK_NUM}${RESET}"
+if curl -s -X POST "${rpc_url}" -H "Content-Type: application/json" --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' >/dev/null; then
+  printf 'Local node responded to eth_blockNumber.\n'
 else
-    echo -e "${YELLOW}[!] Warning: Local Reth RPC at ${RPC_URL} is unresponsive. Please ensure Reth is running.${RESET}"
+  printf 'Warning: local RPC at %s is unresponsive.\n' "$rpc_url" >&2
 fi
 
-# 4. Build Release Binary
-echo -e "${CYAN}[*] Building optimized release binary (cargo build --release)...${RESET}"
+if [[ ! -f "config.toml" ]]; then
+  printf 'Error: config.toml not found. Copy config.example.toml to config.toml.\n' >&2
+  exit 1
+fi
+
 cargo build --release --quiet
-echo -e "${GREEN}[+] Release binary built successfully!${RESET}"
 
-# 5. Enable Production Config Overrides
-echo -e "${CYAN}[*] Strategy Suite Active:${RESET}"
-echo -e "${GREEN}    ✓ Cross-DEX & Triangular Arbitrage Engine${RESET}"
-echo -e "${GREEN}    ✓ Sandwich Attack Engine (Frontrun + Victim + Backrun)${RESET}"
-echo -e "${GREEN}    ✓ Uniswap V3 JIT Liquidity Provisioning Engine${RESET}"
-echo -e "${GREEN}    ✓ MEV Bot Trapping (\"Bait & Trap\") Engine${RESET}"
-echo -e "${GREEN}    ✓ Honeypot Safety Audit & Toxic Token Shield${RESET}"
-echo -e "${GREEN}    ✓ Dynamic Optimal Trade Sizing ($S^*)${RESET}"
-echo -e "${GREEN}    ✓ Atomic Flashloan Capital Integration${RESET}"
+export CHAINS="${CHAINS:-1}"
+export RUST_LOG="${RUST_LOG:-info,oxidity_searcher=debug,strategy=debug}"
 
-echo -e "${CYAN}=============================================================================="${RESET}
-echo -e "${BOLD}${GREEN}  STARTING PRODUCTION SEARCHER ON ETHEREUM MAINNET (CHAIN ID: 1)${RESET}"
-echo -e "${CYAN}=============================================================================="${RESET}
+if [[ "${OXIDITY_ALLOW_LIVE:-}" == "true" ]]; then
+  printf 'Starting without --shadow-mode because OXIDITY_ALLOW_LIVE=true.\n'
+  printf 'This revival step does not treat a live start as profit proof.\n'
+  exec target/release/oxidity-searcher --config config.toml
+fi
 
-# Execute Searcher Binary with Colored Log Environment
-export RUST_LOG="info,oxidity_searcher=debug,strategy=debug,flashloan=info,planner=debug"
-export RUST_BACKTRACE=1
-export CHAINS=1
-
-exec target/release/oxidity-searcher --config config.toml
+printf 'Starting in shadow mode. No bundles will be submitted.\n'
+printf 'Next proof is whether shadow estimates can show profit, not just that the process starts.\n'
+exec target/release/oxidity-searcher --config config.toml --shadow-mode

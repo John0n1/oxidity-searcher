@@ -1,27 +1,25 @@
-# Execution Client Guide (Local Reth Node) ⚡
+# Execution Client Guide
 
-`oxidity-searcher` is engineered for sub-millisecond mempool streaming and execution by pairing directly with a local **Reth** or **Geth** execution client running on the same machine or local gigabit network.
+The searcher is meant to sit next to a local execution client. Public RPC endpoints are a poor fit for pending-transaction visibility and simulation latency.
 
----
+## Local endpoints
 
-## Why Local Reth Is Essential for MEV
-
-* **Sub-Millisecond Mempool Ingestion**: A local WebSocket connection (`ws://127.0.0.1:8546`) delivers pending transactions within **$< 1\text{ ms}$** of network propagation.
-* **Instant EVM State Calls**: Local HTTP RPC (`http://127.0.0.1:8545`) provides lightning-fast `eth_simulateV1` / `debug_traceCall` pre-simulation.
-* **No RPC Rate Limits**: Zero rate limiting or artificial throttling compared to remote third-party RPC providers (Infura, Alchemy, QuickNode).
-
----
-
-## Running Reth for MEV Searchers
-
-### 1. Install Reth
-```bash
-cargo install --git https://github.com/paradigmxyz/reth --locked reth
+```text
+HTTP:      http://127.0.0.1:8545
+WebSocket: ws://127.0.0.1:8546
 ```
 
-### 2. Launch Reth Engine with Full RPC Capabilities
+Put those URLs in `.env` using the names the runtime actually reads:
 
-Run Reth with HTTP and WebSocket servers enabled, plus state simulation APIs (`eth`, `debug`, `trace`):
+```env
+CHAINS=1
+HTTP_PROVIDER_1=http://127.0.0.1:8545
+WEBSOCKET_PROVIDER_1=ws://127.0.0.1:8546
+```
+
+`MAINNET_RPC_URL` and `MAINNET_WS_URL` are not used.
+
+## Example Reth launch
 
 ```bash
 reth node \
@@ -36,11 +34,9 @@ reth node \
   --ws.api eth,net,web3,debug,trace
 ```
 
----
+Geth or Nethermind can be used if they expose the same HTTP/websocket methods, including `eth_simulateV1` and/or `debug_traceCall`.
 
-## Verifying Local Node Connection
-
-Test HTTP connection via `curl`:
+## Check the node
 
 ```bash
 curl -X POST http://127.0.0.1:8545 \
@@ -48,18 +44,4 @@ curl -X POST http://127.0.0.1:8545 \
   --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
 ```
 
-Expected output:
-```json
-{"jsonrpc":"2.0","id":1,"result":"0x1337..."}
-```
-
----
-
-## Config Connection Settings
-
-Ensure `config.toml` and `.env` point to your local node:
-
-```env
-MAINNET_RPC_URL=http://127.0.0.1:8545
-MAINNET_WS_URL=ws://127.0.0.1:8546
-```
+A synced local node is required before shadow mode can observe mainnet flow. Starting the searcher against a missing node is not a profit test.

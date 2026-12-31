@@ -1,628 +1,134 @@
-<div align="center">
-
 # Oxidity Searcher
 
-### Ultra-low-latency, multi-strategy MEV infrastructure written in Rust
+Personal Ethereum mainnet searcher. It watches a local execution node, decodes DEX swaps, plans follow-up trades, simulates them, and can submit private bundles.
 
-[![Rust](https://img.shields.io/badge/Rust-1.78%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Ethereum](https://img.shields.io/badge/Ethereum-Mainnet-627EEA?logo=ethereum&logoColor=white)](https://ethereum.org/)
-[![EVM](https://img.shields.io/badge/EVM-Compatible-3C3C3D)](https://ethereum.org/en/developers/docs/evm/)
+The current revival goal is a machine that can make profit. This repository is the first step: make the tree truthful and bootable so shadow mode can later show whether any opportunity survives simulation. Passing tests and starting the binary do not prove profit.
 
-**Stream pending transactions. Decode DEX activity. Generate opportunities. Simulate atomically. Submit privately.**
+## What the runtime actually does
 
-[Features](#key-features) ·
-[Architecture](#architecture) ·
-[Quick Start](#quick-start) ·
-[Configuration](#configuration) ·
-[Documentation](#documentation)
+Implemented path:
 
-</div>
+1. Load `.env` and `config.toml` (or `--config`).
+2. Require `OXIDITY_WALLET_PRIVATE_KEY` and `OXIDITY_WALLET_ADDRESS`.
+3. Connect with `HTTP_PROVIDER` / `HTTP_PROVIDER_1` and matching websocket or IPC names.
+4. Ingest pending transactions and optional MEV-Share hints.
+5. Decode supported router calldata.
+6. Plan backrun and cross-venue candidates, including flash-loan request building when enabled.
+7. Simulate with `eth_simulateV1`, `debug_traceCall`, or `eth_call`.
+8. In shadow or dry-run mode, record estimates and skip broadcast. Live submission is a separate operator choice.
 
----
+Stubbed handlers:
 
-> [!IMPORTANT]
-> **Oxidity Searcher is advanced blockchain infrastructure.**
->
-> It requires a locally operated execution client, a deployed executor contract, secure signer management, and a thorough understanding of transaction simulation, private order flow, smart-contract risk, and Ethereum execution semantics.
+- **JIT liquidity** (`try_jit_liquidity`): checks that a swap looks like Uniswap V3 and is at least 1 ETH, logs, and returns no submission.
+- **Bot trapping** (`try_bot_trapping_bait_arb`): may inspect an unguarded swap and build components, then always returns no submission.
 
-## Overview
+Ordering / front-run construction exists in code and is gated by `sandwich_attacks_enabled` (runtime default `true` if unset). This revival does not add or enable new trading strategies. The example config sets the flag to `false` for first boot.
 
-**Oxidity Searcher** is an ultra-low-latency, multi-strategy Maximal Extractable Value searcher built in Rust for Ethereum Mainnet and EVM-compatible networks.
+Honeypot screening is implemented as sell-path probes and a toxic-token cache. That is a safety filter, not a profit engine.
 
-It consumes pending transactions directly from local execution-node mempools, decodes multi-DEX interactions in real time, generates candidate execution bundles, evaluates profitability, pre-simulates execution against a local EVM endpoint, and submits signed atomic bundles to private block builders.
-
-### Core execution flow
-
-```text
-Local Reth / Geth
-        |
-        v
-Pending Transaction Stream
-        |
-        v
-Parallel Decode and Classification
-        |
-        v
-Strategy Candidate Generation
-        |
-        v
-Optimal Trade-Sizing Solver
-        |
-        v
-Safety and Toxicity Checks
-        |
-        v
-Local Bundle Simulation
-        |
-        +-- Reverting / Unprofitable --> Drop
-        |
-        v
-Private Builder Submission
-```
-
-### Supported infrastructure
-
-| Layer | Integrations |
-|---|---|
-| Execution clients | Reth, Geth |
-| Transport | HTTP JSON-RPC, WebSockets |
-| Simulation | `eth_simulateV1`, `debug_traceCall` |
-| DEX protocols | Uniswap V2, Uniswap V3, Sushiswap, Balancer, Curve |
-| Flash liquidity | Balancer V2, Aave V3 |
-| Private builders | Flashbots, BeaverBuild, Titan |
-| Runtime | Tokio, Rayon |
-| Storage | SQLite |
-| Primary language | Rust |
-
----
-
-## Key Features
-
-### High-throughput parallel pipeline
-
-Built around **Tokio** and **Rayon**, with parallelized processing for:
-
-- Pending-transaction ingestion
-- Calldata decoding
-- Swap classification
-- Pool-state analysis
-- Candidate generation
-- Profitability evaluation
-- Bundle construction
-- Simulation and relay submission
-
-The pipeline is designed for high-throughput local-node environments where latency directly affects execution viability.
-
-### Multi-strategy engine
-
-#### Cross-DEX and triangular arbitrage
-
-Searches multi-hop token graphs for profitable execution paths across supported liquidity venues.
-
-```text
-Token A -> Token B -> Token C -> Token A
-```
-
-Supported route families include:
-
-- Uniswap V2-compatible pools
-- Uniswap V3 concentrated-liquidity pools
-- Sushiswap
-- Balancer
-- Curve
-
-#### Atomic transaction-ordering strategies
-
-Constructs ordered, atomic bundles around qualifying pending swaps and evaluates the complete bundle locally before submission.
-
-> [!WARNING]
-> Transaction-ordering strategies may be restricted by relay policies, application rules, contractual obligations, or applicable law. Operators are responsible for determining whether a strategy is permitted in their jurisdiction and execution environment.
-
-#### Uniswap V3 JIT liquidity
-
-Evaluates temporary concentrated-liquidity positions around qualifying large swaps, including:
-
-1. Liquidity minting
-2. Target swap execution
-3. Liquidity removal
-4. Fee and profitability accounting
-
-#### Adversarial transaction detection
-
-Detects suspicious or weakly protected transaction patterns, including unusually permissive output constraints, and evaluates defensive or counter-execution opportunities.
-
-#### Honeypot and toxic-token screening
-
-Provides automated sell-path probes and toxicity caching through mechanisms such as:
-
-```rust
-probe_v2_sell_for_toxicity(...)
-probe_v3_sell_for_toxicity(...)
-```
-
-Tokens that fail configured safety checks can be cached and excluded from later candidate generation.
-
-### Analytical trade sizing
-
-The sizing solver estimates peak-profit trade sizes while respecting configured pool-impact constraints.
-
-#### A simplified maximum-size bound is:
----
-```math
-S_{\max}
-=
-\frac{\mathrm{max\_bps} \cdot R_1}
-{10000 - \mathrm{max\_bps}}
-```
----
-Where:
-
-| Symbol             | Meaning                                        |
-| ------------------ | ---------------------------------------------- |
-| $S_{\max}$         | Maximum permitted input size                   |
-| $\mathrm{max_bps}$ | Configured price-impact limit, in basis points |
-| $R_1$              | Relevant pool reserve                          |
-| $S^*$              | Estimated optimal profitable size              |
-
-#### The selected candidate size is therefore bounded by:
----
-```math
-S^* \leq S_{\max}
-```
----
-Candidate sizing is bounded by liquidity, price impact, flash-liquidity availability, gas cost, builder payment, and configured risk limits.
-
-
-### Atomic flash-liquidity integration
-
-Supports flash-liquidity execution through:
-
-- **Balancer V2 Vault**
-- **Aave V3 pools**
-- **Uniswap V2,V3,V4**
-- **dYdX**
-- **MakerDAO**
-  
-This allows qualifying strategies to execute without requiring the operator to permanently hold the full trade principal.
-
-> [!NOTE]
-> Flash liquidity does not remove execution risk. Profitability still depends on contract correctness, simulation accuracy, state freshness, builder inclusion, gas accounting, token behavior, and protocol-specific fees.
-
-### Simulation-first execution gate
-
-Every candidate bundle can be simulated locally before relay submission.
-
-Bundles are rejected when simulation indicates:
-
-- Transaction reversion
-- Insufficient output
-- Negative net profit
-- Excessive gas usage
-- Invalid nonce or state assumptions
-- Failed token-safety checks
-- Violated price-impact limits
-- Insufficient builder-payment margin
-
-Simulation substantially reduces avoidable execution failures, but it cannot guarantee inclusion, profitability, or protection from state changes.
-
-### Private builder submission
-
-Signed atomic bundles can be submitted directly to configured private builder endpoints, including:
-
-- Flashbots
-- BeaverBuild
-- Titan
-
-Example endpoint:
-
-```text
-https://relay.flashbots.net
-```
-
-Relay authentication is performed using a dedicated ECDSA bundle-signing key.
-
----
-
-## Architecture
-
-```text
-+------------------------------------------------------------+
-|                    Local Execution Client                  |
-|                       Reth or Geth                          |
-+------------------------------+-----------------------------+
-                               |
-                     HTTP / WebSocket RPC
-                               |
-+------------------------------v-----------------------------+
-|                    Mempool Ingestion Layer                 |
-|  Subscription management, reconnects, and deduplication   |
-+------------------------------+-----------------------------+
-                               |
-+------------------------------v-----------------------------+
-|                    Transaction Decoder                     |
-|  Router detection, calldata decoding, swap classification |
-+------------------------------+-----------------------------+
-                               |
-+------------------------------v-----------------------------+
-|                    Strategy Engine                         |
-|  Arbitrage, JIT liquidity, ordered bundles, screening     |
-+------------------------------+-----------------------------+
-                               |
-+------------------------------v-----------------------------+
-|                  Optimization and Risk Layer               |
-|  Sizing, price impact, toxicity cache, profitability      |
-+------------------------------+-----------------------------+
-                               |
-+------------------------------v-----------------------------+
-|                    Executor Integration                    |
-|  Calldata construction, flash liquidity, atomic actions   |
-+------------------------------+-----------------------------+
-                               |
-+------------------------------v-----------------------------+
-|                    Local EVM Simulation                    |
-|        eth_simulateV1, debug_traceCall, validation        |
-+------------------------------+-----------------------------+
-                               |
-+------------------------------v-----------------------------+
-|                   Private Relay Submission                |
-|           Flashbots, BeaverBuild, Titan builders          |
-+------------------------------------------------------------+
-```
-
----
-
-## System Requirements
-
-### Minimum software requirements
+## Requirements
 
 | Component | Requirement |
 |---|---|
-| Operating system | Linux |
-| Recommended distributions | Debian, Arch Linux |
-| Rust toolchain | Latest |
-| Build tools | `cargo`, `rustc` |
-| Execution node | Local Reth or Nethermind |
-| Database | SQLite 3 |
-| Network | Stable low-latency connection |
-| Time synchronization | NTP or equivalent |
+| OS | Linux |
+| Rust | Current stable that can build edition 2024 (CI uses `stable`; this tree was verified with rustc 1.101) |
+| Build deps | `pkg-config`, `libssl-dev` |
+| Node | Local Reth, Geth, or Nethermind with HTTP and websocket RPC |
+| Storage | SQLite, default `oxidity_searcher.db` |
 
-### Required RPC endpoints
-
-A typical local configuration exposes:
+Typical local endpoints:
 
 ```text
 HTTP:      http://127.0.0.1:8545
 WebSocket: ws://127.0.0.1:8546
-IPC:       /path/to/reth.ipc (optional)
+IPC:       optional, IPC_PROVIDER_1
 ```
 
-The execution client should support the methods required by the enabled strategies, including:
+Useful RPC methods: `eth_subscribe`, `eth_call`, `eth_getBlockByNumber`, `eth_getTransactionCount`, `eth_feeHistory`, `eth_simulateV1`, `debug_traceCall`.
 
-```text
-eth_subscribe
-eth_call
-eth_getBlockByNumber
-eth_getTransactionCount
-eth_feeHistory
-eth_simulateV1
-debug_traceCall
-```
+Executor source: [`data/UnifiedHardenedExecutor.sol`](data/UnifiedHardenedExecutor.sol).
 
-> [!TIP]
-> Run the searcher and execution client on the same machine or local network whenever possible. Public RPC endpoints generally introduce too much latency, rate limiting, and inconsistent pending-transaction visibility for competitive searcher operation.
-
-### Storage
-
-SQLite is initialized automatically:
-
-```text
-oxidity_searcher.db
-```
-
----
-
-## Quick Start
-
-### 1. Clone the repository
+## Quick start
 
 ```bash
 git clone https://github.com/John0n1/oxidity-searcher.git
 cd oxidity-searcher
-```
-
-### 2. Build the release binary
-
-```bash
 cargo build --release
-```
-
-The compiled binary will be available at:
-
-```text
-target/release/oxidity-searcher
-```
-
-### 3. Create the environment file
-
-```bash
 cp .env.example .env
-```
-
-Configure the required signer and contract values:
-
-```env
-OXIDITY_WALLET_PRIVATE_KEY=0xYOUR_PRIVATE_KEY
-OXIDITY_WALLET_ADDRESS=0xYOUR_WALLET_ADDRESS
-OXIDITY_BUNDLE_PRIVATE_KEY=0xYOUR_BUNDLE_SIGNER_KEY
-OXIDITY_FLASHLOAN_CONTRACT_ADDRESS=0xYOUR_DEPLOYED_EXECUTOR_ADDRESS
-```
-
-> [!CAUTION]
-> Use separate keys for transaction signing and relay authentication. Do not use a primary wallet, exchange wallet, or wallet containing unrelated funds.
-
-### 4. Restrict environment-file permissions
-
-```bash
+cp config.example.toml config.toml
 chmod 600 .env
 ```
 
-### 5. Validate the configuration
+Edit `.env` and replace the `replace_me` placeholders with a dedicated signer. Do not use a primary wallet.
+
+Validate config without starting the engine:
 
 ```bash
-target/release/oxidity-searcher \
-  --config config.toml \
-  --shadow-mode
+target/release/oxidity-searcher --config config.toml --print-effective-config
 ```
 
----
-
-## Shadow Mode
-
-Shadow mode monitors live Mainnet activity and evaluates opportunities without broadcasting production transactions.
+Boot in shadow mode. This observes live state and does not broadcast:
 
 ```bash
-CHAINS=1 \
-target/release/oxidity-searcher \
-  --config config.toml \
-  --shadow-mode
+target/release/oxidity-searcher --config config.toml --shadow-mode
 ```
 
-Use shadow mode to validate:
+`--dry-run` and `--shadow-mode` both force no submission. `shadow_mode = true` in `config.toml` and `OXIDITY_SHADOW_MODE=true` do the same. There is no `dry_run` field in `GlobalSettings`; dry-run is a CLI flag that maps onto the same no-broadcast path.
 
-- Mempool connectivity
-- DEX decoding
-- Pool discovery
-- Strategy generation
-- Sizing behavior
-- Gas estimation
-- Simulation success rates
-- Profit calculations
-- Builder configuration
-
-> [!TIP]
-> Run shadow mode for an extended period before enabling live execution. Compare detected opportunities against actual block outcomes and inspect false positives, simulation mismatches, and stale-state failures.
-
----
-
-## Production Mode
-
-Before enabling live execution, verify that:
-
-- The executor contract is deployed
-- Contract ownership and access controls are correct
-- Providers and pools are allowlisted
-- The signer has sufficient gas and builder-payment capital
-- Relay authentication is working
-- Simulation succeeds against current Mainnet state
-- Profit thresholds include gas and builder payments
-- Emergency pause and withdrawal paths have been tested
-- Monitoring and alerting are active
-
-Example production configuration:
-
-```toml
-debug = false
-shadow_mode = false
-dry_run = false
-flashloan_enabled = true
-```
-
-Launch the searcher:
-
-```bash
-CHAINS=1 \
-target/release/oxidity-searcher \
-  --config config.toml
-```
-
-> [!WARNING]
-> Start with strict limits and minimal signer capital. A successful simulation does not guarantee builder inclusion or identical execution state at the target block.
-
----
+Shadow mode still needs a reachable local node and the required wallet env values. It does not need a deployed executor if `flashloan_enabled = false`.
 
 ## Configuration
 
-Oxidity Searcher uses both environment variables and `config.toml`.
-
-### Environment variables
+The runtime reads environment variables and an optional TOML file. See [`docs/CONFIG.md`](docs/CONFIG.md).
 
 | Variable | Purpose | Secret |
 |---|---|:---:|
-| `OXIDITY_WALLET_PRIVATE_KEY` | Transaction-signing key | Yes |
-| `OXIDITY_WALLET_ADDRESS` | Executor wallet address | No |
-| `OXIDITY_BUNDLE_PRIVATE_KEY` | Private-relay authentication key | Yes |
-| `OXIDITY_FLASHLOAN_CONTRACT_ADDRESS` | Deployed executor contract | No |
-| `CHAINS` | Enabled chain IDs | No |
+| `OXIDITY_WALLET_PRIVATE_KEY` | Transaction signer | Yes |
+| `OXIDITY_WALLET_ADDRESS` | Signer address | No |
+| `OXIDITY_BUNDLE_PRIVATE_KEY` | Relay authentication signer | Yes |
+| `OXIDITY_FLASHLOAN_CONTRACT_ADDRESS` | Deployed executor | No |
+| `HTTP_PROVIDER` / `HTTP_PROVIDER_1` | HTTP JSON-RPC | No |
+| `WEBSOCKET_PROVIDER` / `WEBSOCKET_PROVIDER_1` | Websocket RPC | No |
+| `IPC_PROVIDER` / `IPC_PROVIDER_1` | Optional IPC | No |
+| `CHAINS` | Chain IDs, first boot `1` | No |
+| `OXIDITY_SHADOW_MODE` / `SHADOW_MODE` | Force no broadcast | No |
+| `DATABASE_URL` | SQLite URL | No |
 
-### Operational modes
-
-| Mode | Broadcasts transactions | Uses live state | Recommended purpose |
-|---|:---:|:---:|---|
-| Shadow mode | No | Yes | Strategy observation |
-| Dry run | No | Yes | End-to-end validation |
-| Debug mode | Depends on configuration | Yes | Diagnostics |
-| Production mode | Yes | Yes | Live execution |
-
-### Example `config.toml`
-
-```toml
-debug = false
-shadow_mode = true
-dry_run = true
-flashloan_enabled = false
-```
-
-Configuration fields and defaults are documented in:
-
-```text
-docs/CONFIG.md
-```
-
----
+`MAINNET_RPC_URL` is not read by the runtime.
 
 ## Testing
 
-Run the complete Rust test suite:
+CI runs:
 
 ```bash
-cargo test --all
+cargo fmt --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked --all-targets --all-features
 ```
 
-Run tests with release optimizations:
+Several older files under `tests/` asserted local constants and did not call the engine. Those files were removed. Remaining tests include planner, decoder, config, simulation, and contract-adjacent checks. Two ignored tests in `tests/flashloan_build.rs` are manual mainnet smokes and need staging secrets.
 
-```bash
-cargo test --release --all
-```
-
-Run Clippy with warnings treated as errors:
-
-```bash
-cargo clippy --all-targets --all-features -- -D warnings
-```
-
-Check formatting:
-
-```bash
-cargo fmt --all -- --check
-```
-
-Run a release build:
-
-```bash
-cargo build --release
-```
-
-For contract, fork, integration, and simulation testing, see:
-
-- [`docs/TESTING.md`](docs/TESTING.md)
-- [`docs/CONTRACT_DEPLOYMENT.md`](docs/CONTRACT_DEPLOYMENT.md)
-
----
+Contract tests live under `test/` and expect Foundry. See [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Documentation
 
-Detailed documentation is available in the [`docs/`](docs/) directory.
-
 | Document | Description |
 |---|---|
-| [Configuration Reference](docs/CONFIG.md) | Complete configuration fields, defaults, and examples |
-| [Contract Deployment Guide](docs/CONTRACT_DEPLOYMENT.md) | Executor deployment and initialization |
-| [Execution Client Setup](docs/EXECUTION_CLIENT.md) | Local Reth and RPC configuration |
-| [Testing and Verification](docs/TESTING.md) | Unit, integration, fork, and simulation testing |
-| [Contributing Guidelines](CONTRIBUTING.md) | Development workflow and contribution standards |
-
----
+| [docs/CONFIG.md](docs/CONFIG.md) | Env names, TOML fields, shadow/dry-run |
+| [docs/CONTRACT_DEPLOYMENT.md](docs/CONTRACT_DEPLOYMENT.md) | Executor at `data/UnifiedHardenedExecutor.sol` |
+| [docs/EXECUTION_CLIENT.md](docs/EXECUTION_CLIENT.md) | Local node RPC names |
+| [docs/POOL_INDEX.md](docs/POOL_INDEX.md) | Curated pool index |
+| [docs/TESTING.md](docs/TESTING.md) | Test and lint commands |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Development checks |
 
 ## Security
 
-This repository interacts with private keys, smart contracts, public mempools, private relays, flash-liquidity providers, and rapidly changing blockchain state.
-
-Operators should assume that:
-
-- Configuration mistakes may cause financial loss
-- Tokens may contain malicious or non-standard behavior
-- RPC state may become stale between simulation and execution
-- Private bundles may not be included
-- Builder behavior and policies may change
-- Smart-contract vulnerabilities may bypass off-chain checks
-- Flash-liquidity callbacks increase contract complexity
-- Logging secrets may expose signer credentials
-- Dependency compromise may affect transaction construction
-
-### Recommended key separation
-
-```text
-+-----------------------------+
-| Production Transaction Key  |
-| Limited gas and bribe funds |
-+-----------------------------+
-
-+-----------------------------+
-| Relay Authentication Key    |
-| No custody funds required   |
-+-----------------------------+
-
-+-----------------------------+
-| Contract Administration Key |
-| Offline or hardware-backed  |
-+-----------------------------+
-```
-
-> [!IMPORTANT]
-> Off-chain simulation is a safety layer, not a substitute for executor-contract auditing, strict access controls, bounded approvals, provider validation, emergency controls, and production monitoring.
-
----
-
-## Contributing
-
-Contributions should follow the repository guidelines:
-
-```text
-CONTRIBUTING.md
-```
-
-Before submitting a pull request:
-
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all
-cargo build --release
-```
-
-Security-sensitive issues should not be disclosed through a public issue before maintainers have had an opportunity to review them privately.
-
----
-
-## Responsible Use
-
-Oxidity Searcher is provided for research, infrastructure development, simulation, testing, and lawful blockchain execution.
-
-Users are solely responsible for:
-
-- Compliance with applicable laws and regulations
-- Compliance with builder and relay policies
-- Smart-contract review and deployment safety
-- Key custody and infrastructure security
-- Strategy configuration
-- Financial and operational risk
-- Effects on users and protocols
-
----
+This program handles private keys, a local node, public mempool data, and optional private relays. Simulation is a filter, not a guarantee of inclusion or profit. Keep signer capital small. Do not log secrets.
 
 ## License
 
-Copyright © 2026 **John Hauger Mitander**  
+Copyright © 2026 John Hauger Mitander  
 Contact: `john@mitander.io`
 
 Licensed under the [MIT License](LICENSE).
-
----
-
-<div align="center">
-
-**Built with Rust for low-latency EVM execution.**
-
-[Back to top](#oxidity-searcher)
-
-</div>

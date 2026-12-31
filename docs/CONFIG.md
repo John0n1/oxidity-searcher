@@ -1,70 +1,100 @@
-# Configuration Guide (`config.toml` & `.env`) ⚙️
+# Configuration Guide
 
-This document describes all configuration options available in `config.toml` and environment variables in `.env`.
+The searcher loads configuration from:
 
----
+1. An optional TOML file (`--config`, `config.toml`, or an auto-detected `config.*.toml` with `THIS_ACTIVE = true`).
+2. Allowlisted environment variables, including values from `.env` unless `OXIDITY_LOAD_DOTENV=false`.
+3. CLI flags in `src/main.rs`, which override loaded settings for shadow/dry-run, strategy enablement, slippage, and data dir.
 
-## Environment Variables (`.env`)
+Copy the committed examples:
 
-Secrets and node endpoints are loaded from environment variables or a local `.env` file:
+```bash
+cp .env.example .env
+cp config.example.toml config.toml
+```
+
+Do not commit `.env` or `config.toml`.
+
+## Required environment
+
+Config load fails without:
 
 ```env
-# Signer Wallet & Keys
-OXIDITY_WALLET_PRIVATE_KEY=0x...          # Private key of main execution wallet
-OXIDITY_WALLET_ADDRESS=0x...              # Address of main execution wallet
-OXIDITY_BUNDLE_PRIVATE_KEY=0x...          # Private key used for Flashbots bundle signature headers
-
-# Deployed Contract Address
-OXIDITY_FLASHLOAN_CONTRACT_ADDRESS=0x... # Address of deployed UnifiedHardenedExecutor contract
-
-# Node Providers (Local Reth / Geth)
-MAINNET_RPC_URL=http://127.0.0.1:8545     # Local Reth HTTP JSON-RPC endpoint
-MAINNET_WS_URL=ws://127.0.0.1:8546        # Local Reth WebSocket endpoint for mempool streaming
+OXIDITY_WALLET_PRIVATE_KEY=replace_me
+OXIDITY_WALLET_ADDRESS=0xYourSignerAddress
 ```
 
----
+Optional canonical env names:
 
-## Core Configuration File (`config.toml`)
+| Canonical env | Settings field | Required |
+|---|---|:---:|
+| `OXIDITY_WALLET_PRIVATE_KEY` | `wallet_key` | Yes |
+| `OXIDITY_WALLET_ADDRESS` | `wallet_address` | Yes |
+| `OXIDITY_FLASHLOAN_CONTRACT_ADDRESS` | `executor_address` | No |
+| `OXIDITY_BUNDLE_PRIVATE_KEY` | `bundle_signer_key` | No |
+| `OXIDITY_LOG_LEVEL` | `log_level` | No |
+| `OXIDITY_DEBUG` | `debug` | No |
+| `OXIDITY_SHADOW_MODE` | `shadow_mode` | No |
 
-`config.toml` manages strategy parameters, risk thresholds, and execution modes.
+## Node providers
 
-### 1. Runtime & Chain Settings
-```toml
-chains = [1]                              # Ethereum Mainnet (Chain ID 1)
-debug = true                              # Enable verbose debug logs and decision tracing
-shadow_mode = true                        # Run in dry-run simulation mode (no live broadcasts)
-dry_run = true                            # Skip live transaction submission
-strategy_enabled = true                  # Master toggle for strategy engine
-simulation_backend = "eth_simulate"       # EVM simulation mode ("eth_simulate" or "trace_call")
-max_gas_price_gwei = 100                  # Maximum base fee threshold in Gwei
+The runtime looks for these names. It does not read `MAINNET_RPC_URL` or `MAINNET_WS_URL`.
+
+```env
+CHAINS=1
+HTTP_PROVIDER_1=http://127.0.0.1:8545
+WEBSOCKET_PROVIDER_1=ws://127.0.0.1:8546
+# HTTP_PROVIDER and WEBSOCKET_PROVIDER are fallbacks when the chain-specific name is empty.
+# IPC_PROVIDER_1=/path/to/reth.ipc
 ```
 
-### 2. Flashloans & Strategy Toggles
-```toml
-flashloan_enabled = true                  # Enable zero-capital flashloan borrowing
-flashloan_provider = "auto,uniswapv4,aavev3,balancer" # Preferred flashloan liquidity providers
-sandwich_attacks_enabled = true          # Enable 3-tx sandwich attack engine
-mev_share_enabled = true                 # Enable MEV-Share backrun bundle engine
-allow_non_wrapped_swaps = true           # Allow swaps through native ETH / WETH pools
+`HTTP_PROVIDER_1` is preferred over `HTTP_PROVIDER` for chain 1. The same pattern applies to websocket and IPC.
+
+## Shadow mode and dry-run
+
+Observation without broadcast:
+
+```bash
+target/release/oxidity-searcher --config config.toml --shadow-mode
 ```
 
-### 3. Risk & Safety Guard Controls
-```toml
-max_daily_loss_usd = 50.0                # Daily stop-loss safety circuit breaker in USD
-max_consecutive_reverts = 3              # Max consecutive simulation reverts before circuit trip
-liquidity_impact_max_bps = 200           # Max allowed pool price impact tolerance (200 bps = 2.0%)
-min_net_profit_wei = 100000000000000     # Absolute min profit floor (~0.0001 ETH)
-```
+Equivalent no-broadcast controls:
 
----
+- CLI `--shadow-mode`
+- CLI `--dry-run`
+- TOML `shadow_mode = true`
+- env `OXIDITY_SHADOW_MODE=true` or `SHADOW_MODE=true`
 
-## Live Production Configuration Profile
+`dry_run` is not a TOML field on `GlobalSettings`. `--dry-run` is a CLI flag that is OR-ed with shadow mode and then passed into the engine as no-broadcast `dry_run`.
 
-When deploying live with real funds, update `config.toml` as follows:
+Shadow mode still needs the required wallet env values and a reachable node. It does not prove profit by itself. The next measurement is whether recorded shadow estimates survive later realized outcomes.
+
+## Example `config.toml`
+
+See committed [`config.example.toml`](../config.example.toml). First-boot values:
 
 ```toml
 debug = false
-shadow_mode = false
-dry_run = false
-flashloan_enabled = true
+shadow_mode = true
+chains = [1]
+flashloan_enabled = false
+sandwich_attacks_enabled = false
+simulation_backend = "debug_tracecall"
 ```
+
+Notes that match the code:
+
+- `simulation_backend` default is `debug_tracecall`. `eth_simulate`, `revm`, and `anvil` currently select the `eth_simulateV1` path.
+- `flashloan_provider` is a comma-separated list. Supported tokens include `auto`, `balancer`, `aavev3`, `dydx`, `makerdao`, `uniswapv2`, and `uniswapv3`. Uniswap V4 selection is handled in planner/runtime code when the executor and PoolManager are configured.
+- `sandwich_attacks_enabled` defaults to `true` in code if the field is unset. The example sets `false` for first boot. This revival does not add sandwich or front-run strategies.
+- Router discovery defaults to enabled with `router_discovery_auto_allow = false`.
+
+## Other env names the runtime reads
+
+Passthrough names include `CHAINS`, `DATABASE_URL`, `FLASHBOTS_RELAY_URL`, `MEV_SHARE_STREAM_URL`, `MEV_SHARE_RELAY_URL`, `MEV_SHARE_ENABLED`, `DATA_DIR`, `GLOBAL_DATA_PATH`, `STRATEGY_WORKERS`, `STRATEGY_ENABLED`, `SANDWICH_ATTACKS_ENABLED`, `FLASHLOAN_*`, and `ROUTER_DISCOVERY_*`.
+
+Price-feed API keys such as `ETHERSCAN_API_KEY` are optional and unused for a local-node first boot.
+
+## Live execution
+
+This revival step does not enable live funds. If an operator later turns shadow mode off, that is a separate decision after shadow-mode profit evidence exists. Live mode still needs a deployed executor from `data/UnifiedHardenedExecutor.sol`, a funded signer, and a working relay key.
