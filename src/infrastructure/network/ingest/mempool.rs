@@ -39,6 +39,22 @@ pub struct MempoolScanner {
 const SEEN_MAX: usize = 4;
 #[cfg(not(test))]
 const SEEN_MAX: usize = 50_000;
+#[cfg(test)]
+const HASH_BODY_RETRIES: usize = 2;
+#[cfg(not(test))]
+const HASH_BODY_RETRIES: usize = 5;
+#[cfg(test)]
+const HASH_BODY_RETRY_MS: u64 = 1;
+#[cfg(not(test))]
+const HASH_BODY_RETRY_MS: u64 = 150;
+
+fn pending_body_is_actionable(input_len: usize) -> bool {
+    input_len > 4
+}
+
+fn hash_may_be_marked_seen(body_present: bool) -> bool {
+    body_present
+}
 
 impl MempoolScanner {
     pub fn new(
@@ -114,29 +130,7 @@ impl MempoolScanner {
                                     maybe_hash = stream.next() => {
                                         match maybe_hash {
                                             Some(hash) => {
-                                                if !self.mark_seen(hash).await {
-                                                    continue;
-                                                }
-                                                match self.provider.get_transaction_by_hash(hash).await {
-                                                    Ok(Some(tx)) => {
-                                                        if tx.input().len() > 4 {
-                                                            self.enqueue(StrategyWork::Mempool {
-                                                                tx: Box::new(tx),
-                                                                received_at: std::time::Instant::now(),
-                                                            }).await;
-                                                        }
-                                                    }
-                                                    Ok(None) => {
-                                                        // Hash not yet available; skip
-                                                    }
-                                                    Err(err) => {
-                                                        tracing::debug!(
-                                                            target: "mempool",
-                                                            error = %err,
-                                                            "Failed to fetch pending tx by hash"
-                                                        );
-                                                    }
-                                                }
+                                                self.ingest_pending_hash(hash).await;
                                             }
                                             None => break,
                                         }
@@ -223,28 +217,7 @@ impl MempoolScanner {
                 match self.provider.get_filter_changes::<B256>(filter_id).await {
                     Ok(hashes) => {
                         for hash in hashes {
-                            if !self.mark_seen(hash).await {
-                                continue;
-                            }
-                            match self.provider.get_transaction_by_hash(hash).await {
-                                Ok(Some(tx)) => {
-                                    if tx.input().len() > 4 {
-                                        self.enqueue(StrategyWork::Mempool {
-                                            tx: Box::new(tx),
-                                            received_at: std::time::Instant::now(),
-                                        })
-                                        .await;
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    tracing::debug!(
-                                        target: "mempool",
-                                        error = %err,
-                                        "poll hash fetch failed"
-                                    );
-                                }
-                            }
+                            self.ingest_pending_hash(hash).await;
                         }
                     }
                     Err(err) => {
@@ -281,6 +254,54 @@ impl MempoolScanner {
         remember_with_bounded_order(&self.seen, &self.seen_order, hash, SEEN_MAX).await
     }
 
+    async fn ingest_pending_hash(&self, hash: B256) {
+        if self.seen.contains(&hash) {
+            return;
+        }
+        match self.fetch_pending_body(hash).await {
+            Some(tx) => {
+                if !hash_may_be_marked_seen(true) || !self.mark_seen(hash).await {
+                    return;
+                }
+                if pending_body_is_actionable(tx.input().len()) {
+                    self.enqueue(StrategyWork::Mempool {
+                        tx: Box::new(tx),
+                        received_at: std::time::Instant::now(),
+                    })
+                    .await;
+                }
+            }
+            None => {
+                tracing::debug!(
+                    target: "mempool",
+                    hash = %format!("{hash:#x}"),
+                    "Pending hash body is not available yet; leaving hash unseen"
+                );
+            }
+        }
+    }
+
+    async fn fetch_pending_body(&self, hash: B256) -> Option<Transaction> {
+        for attempt in 0..HASH_BODY_RETRIES {
+            match self.provider.get_transaction_by_hash(hash).await {
+                Ok(Some(tx)) => return Some(tx),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        target: "mempool",
+                        error = %err,
+                        attempt,
+                        "Failed to fetch pending tx by hash"
+                    );
+                }
+            }
+            if attempt + 1 < HASH_BODY_RETRIES {
+                sleep(Duration::from_millis(HASH_BODY_RETRY_MS)).await;
+            }
+        }
+        None
+    }
+
     async fn enqueue(&self, work: StrategyWork) {
         let pushed = self.work_queue.push(work).await;
         self.stats.record_ingest_enqueue(pushed.dropped_oldest);
@@ -315,6 +336,36 @@ mod tests {
         scanner.mark_seen(B256::from_slice(&[4u8; 32])).await;
         scanner.mark_seen(B256::from_slice(&[5u8; 32])).await;
         assert!(scanner.mark_seen(h1).await);
+    }
+
+    #[test]
+    fn missing_pending_body_is_not_marked_seen() {
+        assert!(!hash_may_be_marked_seen(false));
+        assert!(hash_may_be_marked_seen(true));
+        assert!(pending_body_is_actionable(5));
+        assert!(!pending_body_is_actionable(4));
+    }
+
+    #[tokio::test]
+    async fn unseen_hash_stays_unseen_until_marked_after_body() {
+        let rpc = crate::services::strategy::simulation::spawn_json_rpc_mock(|method, _params| {
+            if method == "eth_getTransactionByHash" {
+                return Ok(serde_json::Value::Null);
+            }
+            Err("method not found".into())
+        })
+        .await;
+        let provider = WsProvider::new_http(Url::parse(&rpc).unwrap());
+        let queue = Arc::new(crate::services::strategy::execution::work_queue::WorkQueue::new(4));
+        let stats = Arc::new(StrategyStats::default());
+        let scanner = MempoolScanner::new(provider, queue, stats, 4, CancellationToken::new());
+        let hash = B256::from_slice(&[9u8; 32]);
+        assert!(!scanner.seen.contains(&hash));
+        scanner.ingest_pending_hash(hash).await;
+        assert!(
+            !scanner.seen.contains(&hash),
+            "a hash whose body never arrived must stay unseen"
+        );
     }
 }
 

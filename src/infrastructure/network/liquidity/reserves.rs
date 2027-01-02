@@ -621,9 +621,9 @@ impl ReserveCache {
                 token0_call.call(),
                 token1_call.call(),
             );
-            if pair_code.map(|c| c.is_empty()).unwrap_or(true)
-                || t0_code.map(|c| c.is_empty()).unwrap_or(true)
-                || t1_code.map(|c| c.is_empty()).unwrap_or(true)
+            if pair_code.as_ref().map(|c| c.is_empty()).unwrap_or(false)
+                || t0_code.as_ref().map(|c| c.is_empty()).unwrap_or(false)
+                || t1_code.as_ref().map(|c| c.is_empty()).unwrap_or(false)
             {
                 tracing::warn!(
                     target: "reserves",

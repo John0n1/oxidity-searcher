@@ -163,13 +163,30 @@ fn rpc_error_is_rate_limited_or_unavailable(code: i64, message: &str) -> bool {
     msg.contains("rate limit")
         || msg.contains("too many requests")
         || msg.contains("limit exceeded")
-        || msg.contains("429")
+        || message_has_http_status_429(&msg)
         || msg.contains("timeout")
         || msg.contains("temporarily unavailable")
         || msg.contains("unauthorized")
         || msg.contains("invalid api key")
         || msg.contains("forbidden")
         || msg.contains("api key")
+}
+
+fn message_has_http_status_429(message: &str) -> bool {
+    let bytes = message.as_bytes();
+    let mut index = 0usize;
+    while index + 3 <= bytes.len() {
+        if bytes[index..].starts_with(b"429") {
+            let before_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+            let after = index + 3;
+            let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 fn rpc_error_is_method_miss(code: i64, message: &str) -> bool {
@@ -205,6 +222,15 @@ mod tests {
         assert!(rpc_error_should_failover(
             -32005,
             "Rate limit exceeded. To obtain higher limits, please request a personal token"
+        ));
+        assert!(rpc_error_should_failover(429, "slow down"));
+        assert!(rpc_error_should_failover(
+            -32000,
+            "HTTP 429 Too Many Requests"
+        ));
+        assert!(!rpc_error_should_failover(
+            -32000,
+            "insufficient funds for gas * price + value: tx 0xabc429def0123456789"
         ));
         assert!(!rpc_error_should_failover_for_methods(
             -32601,

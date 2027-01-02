@@ -135,6 +135,10 @@ pub struct StoredPlannedCandidate {
     pub rejected_reason: Option<String>,
     pub planned_tx_hash: Option<String>,
     pub status: String,
+    pub quoted_profit_wei: Option<String>,
+    pub gas_cost_wei: Option<String>,
+    pub execution_cost_wei: Option<String>,
+    pub shortfall_wei: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -955,6 +959,47 @@ impl Database {
         Ok(())
     }
 
+    pub async fn reject_planned_candidate(
+        &self,
+        candidate_id: &str,
+        status: &str,
+        planned_tx_hash: Option<&str>,
+        rejected_reason: &str,
+        quoted_profit_wei: Option<&str>,
+        gas_cost_wei: Option<&str>,
+        execution_cost_wei: Option<&str>,
+        shortfall_wei: Option<&str>,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            r#"
+            UPDATE planned_candidates
+            SET status=?,
+                planned_tx_hash=COALESCE(?, planned_tx_hash),
+                rejected_reason=?,
+                quoted_profit_wei=COALESCE(?, quoted_profit_wei),
+                gas_cost_wei=COALESCE(?, gas_cost_wei),
+                execution_cost_wei=COALESCE(?, execution_cost_wei),
+                shortfall_wei=COALESCE(?, shortfall_wei),
+                updated_at=CURRENT_TIMESTAMP
+            WHERE candidate_id=?
+            "#,
+        )
+        .bind(status)
+        .bind(planned_tx_hash)
+        .bind(rejected_reason)
+        .bind(quoted_profit_wei)
+        .bind(gas_cost_wei)
+        .bind(execution_cost_wei)
+        .bind(shortfall_wei)
+        .bind(candidate_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            AppError::Initialization(format!("Planned candidate reject update failed: {e}"))
+        })?;
+        Ok(())
+    }
+
     pub async fn save_simulation_failure(
         &self,
         record: &SimulationFailureRecord<'_>,
@@ -1031,7 +1076,8 @@ impl Database {
         let rows = sqlx::query(
             r#"
             SELECT candidate_id, opportunity_id, source, plan_type, size_wei, selected,
-                   rejected_reason, planned_tx_hash, status
+                   rejected_reason, planned_tx_hash, status, quoted_profit_wei, gas_cost_wei,
+                   execution_cost_wei, shortfall_wei
             FROM planned_candidates
             WHERE chain_id=? AND opportunity_id=?
             ORDER BY created_at ASC, candidate_id ASC
@@ -1054,6 +1100,10 @@ impl Database {
                 rejected_reason: row.get("rejected_reason"),
                 planned_tx_hash: row.get("planned_tx_hash"),
                 status: row.get("status"),
+                quoted_profit_wei: row.get("quoted_profit_wei"),
+                gas_cost_wei: row.get("gas_cost_wei"),
+                execution_cost_wei: row.get("execution_cost_wei"),
+                shortfall_wei: row.get("shortfall_wei"),
             })
             .collect())
     }

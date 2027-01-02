@@ -106,6 +106,16 @@ fn local_tip_stall_threshold_secs(max_lag_blocks: u64) -> u64 {
 
 /// Freshness is the local node's own sync flag, protocol lag, and tip progress.
 /// A public RPC sitting a few blocks ahead does not make a synced local node stale.
+/// An `eth_syncing` object is lag only when the reported blocks show the node is behind.
+/// Equal `currentBlock` and `highestBlock` means the client is caught up.
+fn syncing_object_lag(current: Option<u64>, highest: Option<u64>) -> (bool, Option<u64>) {
+    match (current, highest) {
+        (Some(current), Some(highest)) if current >= highest => (false, Some(0)),
+        (Some(current), Some(highest)) => (false, Some(highest.saturating_sub(current))),
+        _ => (true, None),
+    }
+}
+
 fn decide_provider_freshness(
     eth_syncing: bool,
     protocol_lag: Option<u64>,
@@ -490,18 +500,23 @@ impl Engine {
                 }
             }
             Ok(Value::Object(map)) => {
-                state.eth_syncing = true;
                 state.current_block = map.get("currentBlock").and_then(Self::parse_block_field);
                 state.highest_block = map.get("highestBlock").and_then(Self::parse_block_field);
-                if let (Some(current), Some(highest)) = (state.current_block, state.highest_block) {
-                    let lag = highest.saturating_sub(current);
+                let (syncing, lag) = syncing_object_lag(state.current_block, state.highest_block);
+                state.eth_syncing = syncing;
+                if let Some(lag) = lag {
                     state.protocol_lag = Some(lag);
                     if lag > max_lag_blocks {
                         state.reasons.push(format!(
                             "eth_syncing_lag={} (highest={} current={} threshold={})",
-                            lag, highest, current, max_lag_blocks
+                            lag,
+                            state.highest_block.unwrap_or_default(),
+                            state.current_block.unwrap_or_default(),
+                            max_lag_blocks
                         ));
                     }
+                } else if syncing {
+                    state.reasons.push("eth_syncing=object".to_string());
                 }
             }
             Ok(other) => {
@@ -608,9 +623,8 @@ impl Engine {
                         category,
                         address = %format!("{:#x}", *addr),
                         error = %e,
-                        "Failed to validate allowlist entry; dropping"
+                        "Failed to validate allowlist entry; keeping address because the RPC error is not missing code"
                     );
-                    invalid.push(*addr);
                 }
             }
         }
@@ -1060,9 +1074,8 @@ impl Engine {
                         target: "registry",
                         pool = %format!("{:#x}", pool),
                         error = %e,
-                        "Failed to validate Aave pool; disabling"
+                        "Failed to validate Aave pool; keeping configured pool because the RPC error is not missing code"
                     );
-                    aave_pool = None;
                 }
             }
         }
@@ -1351,6 +1364,49 @@ mod tests {
             20,
             Some(100),
             Some(99),
+            4,
+            stall_threshold
+        ));
+    }
+
+    #[test]
+    fn caught_up_syncing_object_is_not_lag() {
+        let (syncing, lag) = syncing_object_lag(Some(100), Some(100));
+        assert!(!syncing);
+        assert_eq!(lag, Some(0));
+        let stall_threshold = local_tip_stall_threshold_secs(20);
+        assert!(!decide_provider_freshness(
+            syncing,
+            lag,
+            20,
+            Some(100),
+            Some(99),
+            4,
+            stall_threshold
+        ));
+    }
+
+    #[test]
+    fn syncing_object_uses_reported_block_lag() {
+        let (syncing, lag) = syncing_object_lag(Some(90), Some(100));
+        assert!(!syncing);
+        assert_eq!(lag, Some(10));
+        let stall_threshold = local_tip_stall_threshold_secs(20);
+        assert!(!decide_provider_freshness(
+            syncing,
+            lag,
+            20,
+            Some(90),
+            Some(89),
+            4,
+            stall_threshold
+        ));
+        assert!(decide_provider_freshness(
+            syncing,
+            Some(21),
+            20,
+            Some(90),
+            Some(89),
             4,
             stall_threshold
         ));
