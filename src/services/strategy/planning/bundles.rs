@@ -553,6 +553,25 @@ impl StrategyExecutor {
             count,
         })
     }
+
+    /// Return an unused lease so a later candidate in the same block can reuse the nonce.
+    /// Rewinds only when this lease is still the latest reservation for the current block.
+    pub async fn release_nonces(&self, lease: &NonceLease) -> Result<(), AppError> {
+        if lease.count == 0 {
+            return Ok(());
+        }
+        let mut guard = self.bundle_state.lock().await;
+        let Some(state) = guard.as_mut() else {
+            return Ok(());
+        };
+        if state.block != lease.block || state.next_nonce != lease.end() {
+            return Ok(());
+        }
+        state.next_nonce = lease.base;
+        self.persist_nonce_state(state.block, state.next_nonce, &state.touched_pools)
+            .await;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +579,7 @@ mod tests {
     use super::*;
     use crate::services::strategy::execution::strategy::dummy_executor_for_tests;
     use alloy::primitives::address;
+    use std::sync::atomic::Ordering;
 
     fn request_with_nonce(nonce: u64, to: Address) -> TransactionRequest {
         TransactionRequest {
@@ -714,5 +734,41 @@ mod tests {
             err,
             AppError::Strategy(msg) if msg.contains("Single merge would exceed Flashbots bundle limits")
         ));
+    }
+
+    #[tokio::test]
+    async fn release_nonces_rewinds_unused_lease() {
+        let exec = dummy_executor_for_tests().await;
+        exec.current_block.store(100, Ordering::Relaxed);
+        {
+            let mut guard = exec.bundle_state.lock().await;
+            *guard = Some(BundleState::new(100, 5));
+        }
+
+        let lease = exec.lease_nonces(2).await.expect("lease");
+        assert_eq!(exec.peek_nonce_for_sim().await.expect("peek"), 7);
+        exec.release_nonces(&lease).await.expect("release");
+        assert_eq!(
+            exec.peek_nonce_for_sim().await.expect("peek after release"),
+            5
+        );
+
+        let reused = exec.lease_nonces(1).await.expect("reuse");
+        assert_eq!(reused.base, 5);
+    }
+
+    #[tokio::test]
+    async fn release_nonces_does_not_rewind_a_later_lease() {
+        let exec = dummy_executor_for_tests().await;
+        exec.current_block.store(100, Ordering::Relaxed);
+        {
+            let mut guard = exec.bundle_state.lock().await;
+            *guard = Some(BundleState::new(100, 5));
+        }
+
+        let first = exec.lease_nonces(1).await.expect("first");
+        let _second = exec.lease_nonces(1).await.expect("second");
+        exec.release_nonces(&first).await.expect("release first");
+        assert_eq!(exec.peek_nonce_for_sim().await.expect("peek"), 7);
     }
 }

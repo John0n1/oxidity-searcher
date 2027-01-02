@@ -1392,7 +1392,7 @@ impl StrategyExecutor {
         amount: U256,
         token: Address,
     ) -> Option<U256> {
-        if token == self.wrapped_native {
+        if token == self.wrapped_native || token.is_zero() {
             return Some(amount);
         }
         if let Some(native_out) = self.estimate_native_out(amount, token).await {
@@ -2069,7 +2069,7 @@ fn f64_native_to_wei(value_native: f64) -> Option<U256> {
 }
 
 #[cfg(test)]
-pub(crate) use tests::dummy_executor_for_tests;
+pub(crate) use tests::{dummy_executor_for_tests, dummy_executor_for_tests_with_rpc};
 
 #[cfg(test)]
 mod tests {
@@ -2861,10 +2861,17 @@ mod tests {
     }
 
     pub(crate) async fn dummy_executor_for_tests() -> StrategyExecutor {
+        dummy_executor_for_tests_with_rpc("http://localhost:8545", "revm").await
+    }
+
+    pub(crate) async fn dummy_executor_for_tests_with_rpc(
+        rpc_url: &str,
+        simulation_backend: &str,
+    ) -> StrategyExecutor {
         let work_queue =
             Arc::new(crate::services::strategy::execution::work_queue::WorkQueue::new(8));
         let (_block_tx, block_rx) = tokio::sync::broadcast::channel::<Header>(1);
-        let http = HttpProvider::new_http(Url::parse("http://localhost:8545").unwrap());
+        let http = HttpProvider::new_http(Url::parse(rpc_url).unwrap());
         let safety_guard = Arc::new(SafetyGuard::new());
         let stats = Arc::new(StrategyStats::default());
         let bundle_sender = Arc::new(BundleSender::new(
@@ -2890,7 +2897,7 @@ mod tests {
         let gas_oracle = GasOracle::new(http.clone(), 1);
         let price_feed = PriceFeed::new(http.clone(), 1, HashMap::new(), PriceApiKeys::default())
             .expect("price feed");
-        let simulator = Simulator::new(http.clone(), SimulationBackend::new("revm"));
+        let simulator = Simulator::new(http.clone(), SimulationBackend::new(simulation_backend));
         let token_manager = Arc::new(TokenManager::default());
         let nonce_manager = NonceManager::new(http.clone(), Address::ZERO);
         let reserve_cache = Arc::new(ReserveCache::new(http.clone()));
@@ -2938,7 +2945,7 @@ mod tests {
             aave_pool: None,
             reserve_cache,
             sandwich_attacks_enabled: true,
-            simulation_backend: "revm".to_string(),
+            simulation_backend: simulation_backend.to_string(),
             worker_limit: 8,
             shutdown: CancellationToken::new(),
             receipt_poll_ms: 500,
@@ -2990,6 +2997,22 @@ mod tests {
                 .sim_latency_ms_count_mevshare
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn native_eth_settlement_is_valued_as_native_wei() {
+        let exec = dummy_executor_for_tests().await;
+        let amount = U256::from(123_456u64);
+        assert_eq!(
+            exec.estimate_settlement_native_out(amount, Address::ZERO)
+                .await,
+            Some(amount)
+        );
+        assert_eq!(
+            exec.estimate_settlement_native_out(amount, exec.wrapped_native)
+                .await,
+            Some(amount)
         );
     }
 }
