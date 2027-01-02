@@ -24,7 +24,11 @@ use alloy::rpc::types::eth::state::StateOverride;
 use alloy::rpc::types::eth::{
     BlockId, BlockNumberOrTag, Bundle, StateContext, Transaction, TransactionRequest,
 };
-use alloy::rpc::types::trace::geth::{DefaultFrame, GethDebugTracingCallOptions};
+#[cfg(test)]
+use alloy::rpc::types::trace::geth::DefaultFrame;
+use alloy::rpc::types::trace::geth::{
+    CallConfig, CallFrame, CallLogFrame, GethDebugTracingCallOptions, GethDebugTracingOptions,
+};
 use alloy::sol_types::SolInterface;
 use alloy::transports::{RpcError as TransportRpcError, TransportError};
 use alloy_sol_types::{Revert, SolError};
@@ -448,7 +452,8 @@ impl Simulator {
                     .await
             }
             SimulationBackendMethod::DebugTraceCall => {
-                self.simulate_request_with_debug_trace(req).await
+                self.simulate_request_with_debug_trace(req, state_override)
+                    .await
             }
             SimulationBackendMethod::EthCall => {
                 Ok(Some(self.simulate_request_with_eth_call(req).await?))
@@ -516,29 +521,19 @@ impl Simulator {
     async fn simulate_request_with_debug_trace(
         &self,
         req: TransactionRequest,
+        state_override: Option<StateOverride>,
     ) -> Result<Option<SimulationOutcome>, AppError> {
         if self.debug_trace_missing() {
             return Ok(None);
         }
-        let trace_options = GethDebugTracingCallOptions::default();
+        let trace_options = debug_trace_options_with_logs(state_override);
         let block = BlockId::Number(BlockNumberOrTag::Pending);
         match self
             .provider
-            .debug_trace_call(req.clone(), block, trace_options)
+            .debug_trace_call_callframe(req.clone(), block, trace_options)
             .await
         {
-            Ok(trace) => match trace.try_into_default_frame() {
-                Ok(frame) => Ok(Some(default_frame_to_outcome(frame))),
-                Err(err) => {
-                    tracing::warn!(
-                        target: "simulation",
-                        backend = "debug_trace_call",
-                        error = ?err,
-                        "unexpected trace frame"
-                    );
-                    Ok(None)
-                }
-            },
+            Ok(frame) => Ok(Some(call_frame_to_outcome(frame))),
             Err(e) => {
                 let rpc_code = rpc_error_info(&e).code;
                 if rpc_method_unavailable(&e) {
@@ -640,7 +635,10 @@ impl Simulator {
                     }
                 }
                 SimulationBackendMethod::DebugTraceCall => {
-                    if let Some(outcomes) = self.try_bundle_with_debug_trace(txs).await? {
+                    if let Some(outcomes) = self
+                        .try_bundle_with_debug_trace(txs, state_override.clone())
+                        .await?
+                    {
                         if outcomes.len() != txs.len() {
                             tracing::warn!(
                                 target: "simulation",
@@ -745,6 +743,7 @@ impl Simulator {
     async fn try_bundle_with_debug_trace(
         &self,
         txs: &[TransactionRequest],
+        state_override: Option<StateOverride>,
     ) -> Result<Option<Vec<SimulationOutcome>>, AppError> {
         if self.debug_trace_missing() {
             return Ok(None);
@@ -757,11 +756,11 @@ impl Simulator {
             block_number: Some(BlockId::Number(BlockNumberOrTag::Pending)),
             transaction_index: None,
         };
-        let trace_options = GethDebugTracingCallOptions::default();
+        let trace_options = debug_trace_options_with_logs(state_override);
 
         match self
             .provider
-            .debug_trace_call_many(vec![bundle], context, trace_options)
+            .debug_trace_call_many_callframe(vec![bundle], context, trace_options)
             .await
         {
             Ok(traces) => {
@@ -770,19 +769,8 @@ impl Simulator {
                 }
                 let mut outcomes = Vec::new();
                 for trace_set in traces {
-                    for trace in trace_set {
-                        match trace.try_into_default_frame() {
-                            Ok(frame) => outcomes.push(default_frame_to_outcome(frame)),
-                            Err(err) => {
-                                tracing::warn!(
-                                    target: "simulation",
-                                    backend = "debug_trace_call",
-                                    error = ?err,
-                                    "unexpected trace frame in bundle"
-                                );
-                                return Ok(None);
-                            }
-                        }
+                    for frame in trace_set {
+                        outcomes.push(call_frame_to_outcome(frame));
                     }
                 }
                 Ok(Some(outcomes))
@@ -940,28 +928,105 @@ fn sim_call_result_to_outcome(call: &SimCallResult) -> SimulationOutcome {
             .logs
             .iter()
             .filter_map(|log| {
-                let topics = log.topics();
-                let signature = keccak256("ProfitSettled(address,uint256,address)");
-                if topics.len() != 3 || topics[0] != signature {
-                    return None;
-                }
-                let token = Address::from_slice(&topics[1].as_slice()[12..]);
-                let receiver = Address::from_slice(&topics[2].as_slice()[12..]);
-                let data = log.data().data.as_ref();
-                if data.len() < 32 {
-                    return None;
-                }
-                Some(SettledProfit {
-                    emitter: log.address(),
-                    token,
-                    receiver,
-                    amount: U256::from_be_slice(&data[..32]),
-                })
+                settled_profit_from_log(log.address(), log.topics(), log.data().data.as_ref())
             })
             .collect(),
     }
 }
 
+fn debug_trace_options_with_logs(
+    state_override: Option<StateOverride>,
+) -> GethDebugTracingCallOptions {
+    let mut options = GethDebugTracingCallOptions::from(GethDebugTracingOptions::call_tracer(
+        CallConfig::default().with_log(),
+    ));
+    if let Some(overrides) = state_override {
+        options = options.with_state_overrides(overrides);
+    }
+    options
+}
+
+fn settled_profit_from_log(
+    emitter: Address,
+    topics: &[alloy::primitives::B256],
+    data: &[u8],
+) -> Option<SettledProfit> {
+    let signature = keccak256("ProfitSettled(address,uint256,address)");
+    if topics.len() != 3 || topics[0] != signature || data.len() < 32 {
+        return None;
+    }
+    Some(SettledProfit {
+        emitter,
+        token: Address::from_slice(&topics[1].as_slice()[12..]),
+        receiver: Address::from_slice(&topics[2].as_slice()[12..]),
+        amount: U256::from_be_slice(&data[..32]),
+    })
+}
+
+fn settled_profits_from_call_log(log: &CallLogFrame) -> Option<SettledProfit> {
+    let emitter = log.address?;
+    let topics = log.topics.as_deref()?;
+    let data = log.data.as_ref()?;
+    settled_profit_from_log(emitter, topics, data.as_ref())
+}
+
+fn collect_call_frame_settled_profits(frame: &CallFrame, out: &mut Vec<SettledProfit>) {
+    if frame.error.is_some() || frame.is_revert() {
+        return;
+    }
+    for log in &frame.logs {
+        if let Some(profit) = settled_profits_from_call_log(log) {
+            out.push(profit);
+        }
+    }
+    for child in &frame.calls {
+        collect_call_frame_settled_profits(child, out);
+    }
+}
+
+fn call_frame_to_outcome(frame: CallFrame) -> SimulationOutcome {
+    let success = frame.error.is_none() && !frame.is_revert();
+    let return_data = frame
+        .output
+        .as_ref()
+        .map(|bytes| bytes.to_vec())
+        .unwrap_or_default();
+    if !success {
+        tracing::debug!(
+            target: "simulation",
+            "Simulation Revert Reason: {}",
+            decode_flashloan_revert(&return_data)
+        );
+    }
+    let reason = if success {
+        None
+    } else {
+        frame
+            .revert_reason
+            .clone()
+            .or(frame.error.clone())
+            .or_else(|| {
+                if return_data.is_empty() {
+                    None
+                } else {
+                    Some(decode_flashloan_revert(&return_data))
+                }
+            })
+    };
+    let mut settled_profits = Vec::new();
+    if success {
+        collect_call_frame_settled_profits(&frame, &mut settled_profits);
+    }
+    SimulationOutcome {
+        success,
+        gas_used: u64::try_from(frame.gas_used).unwrap_or(u64::MAX),
+        return_data,
+        reason,
+        settled_profits,
+    }
+}
+
+#[cfg(test)]
 fn default_frame_to_outcome(frame: DefaultFrame) -> SimulationOutcome {
     let success = !frame.failed;
     if !success {
@@ -1320,6 +1385,230 @@ mod tests {
             "execution reverted: custom error"
         ));
     }
+
+    fn profit_settled_log(
+        emitter: Address,
+        token: Address,
+        receiver: Address,
+        amount: U256,
+    ) -> CallLogFrame {
+        let mut token_topic = [0u8; 32];
+        token_topic[12..].copy_from_slice(token.as_slice());
+        let mut receiver_topic = [0u8; 32];
+        receiver_topic[12..].copy_from_slice(receiver.as_slice());
+        CallLogFrame {
+            address: Some(emitter),
+            topics: Some(vec![
+                keccak256("ProfitSettled(address,uint256,address)"),
+                token_topic.into(),
+                receiver_topic.into(),
+            ]),
+            data: Some(Bytes::from(amount.to_be_bytes::<32>().to_vec())),
+            position: None,
+            index: None,
+        }
+    }
+
+    #[test]
+    fn call_frame_observes_native_profit_settled_log() {
+        let emitter = Address::repeat_byte(0x42);
+        let receiver = Address::repeat_byte(0x24);
+        let amount = U256::from(55_000u64);
+        let frame = CallFrame {
+            from: Address::repeat_byte(0x11),
+            to: Some(emitter),
+            gas_used: U256::from(21_000u64),
+            input: Bytes::new(),
+            output: Some(Bytes::new()),
+            logs: vec![profit_settled_log(emitter, Address::ZERO, receiver, amount)],
+            typ: "CALL".to_string(),
+            ..Default::default()
+        };
+
+        let outcome = call_frame_to_outcome(frame);
+        assert!(outcome.success);
+        assert_eq!(outcome.settled_profits.len(), 1);
+        assert_eq!(outcome.settled_profits[0].emitter, emitter);
+        assert_eq!(outcome.settled_profits[0].token, Address::ZERO);
+        assert_eq!(outcome.settled_profits[0].amount, amount);
+    }
+
+    #[test]
+    fn debug_trace_options_request_logs_and_state_overrides() {
+        let signer = Address::repeat_byte(0x11);
+        let overrides = alloy::rpc::types::eth::state::StateOverridesBuilder::default()
+            .with_balance(signer, U256::from(5u64))
+            .with_nonce(signer, 9)
+            .build();
+        let options = debug_trace_options_with_logs(Some(overrides));
+        let encoded = serde_json::to_value(&options).expect("serialize options");
+        assert_eq!(encoded["tracer"], "callTracer");
+        assert_eq!(encoded["tracerConfig"]["withLog"], true);
+        assert_eq!(
+            encoded["stateOverrides"][format!("{signer:#x}")]["balance"],
+            "0x5"
+        );
+        assert_eq!(
+            encoded["stateOverrides"][format!("{signer:#x}")]["nonce"],
+            "0x9"
+        );
+    }
+
+    #[tokio::test]
+    async fn debug_trace_call_many_observes_settlement_and_applies_overrides() {
+        use alloy::rpc::types::eth::state::StateOverridesBuilder;
+        use std::sync::{Arc, Mutex};
+
+        let signer = Address::repeat_byte(0x11);
+        let executor = Address::repeat_byte(0x42);
+        let receiver = Address::repeat_byte(0x24);
+        let amount = U256::from(77_000u64);
+        let seen = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let seen_clone = seen.clone();
+        let rpc = spawn_json_rpc_mock(move |method, params| {
+            if method == "debug_traceCallMany" {
+                *seen_clone.lock().expect("lock") = Some(params.clone());
+                let frame = serde_json::json!({
+                    "from": format!("{signer:#x}"),
+                    "to": format!("{executor:#x}"),
+                    "gas": "0x5208",
+                    "gasUsed": "0x5208",
+                    "input": "0x",
+                    "output": "0x",
+                    "type": "CALL",
+                    "logs": [{
+                        "address": format!("{executor:#x}"),
+                        "topics": [
+                            format!("{:#x}", keccak256("ProfitSettled(address,uint256,address)")),
+                            format!("{:#x}", alloy::primitives::B256::ZERO),
+                            format!("0x000000000000000000000000{}", hex::encode(receiver.as_slice()))
+                        ],
+                        "data": format!("0x{:064x}", amount)
+                    }]
+                });
+                return Ok(serde_json::json!([[frame]]));
+            }
+            Err("method not found".to_string())
+        })
+        .await;
+
+        let provider = HttpProvider::new_http(rpc.parse().expect("url"));
+        let simulator = Simulator::new(provider, SimulationBackend::new("debug_tracecall"));
+        let request = TransactionRequest {
+            from: Some(signer),
+            to: Some(TxKind::Call(executor)),
+            nonce: Some(9),
+            gas: Some(21_000),
+            ..Default::default()
+        };
+        let overrides = StateOverridesBuilder::default()
+            .with_balance(signer, U256::from(123u64))
+            .with_nonce(signer, 9)
+            .build();
+        let outcomes = simulator
+            .simulate_bundle_requests(&[request], Some(overrides))
+            .await
+            .expect("simulate");
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].success);
+        assert_eq!(outcomes[0].settled_profits.len(), 1);
+        assert_eq!(outcomes[0].settled_profits[0].token, Address::ZERO);
+        assert_eq!(outcomes[0].settled_profits[0].amount, amount);
+
+        let params = seen.lock().expect("lock").clone().expect("trace params");
+        let options = &params[2];
+        assert_eq!(options["tracer"], "callTracer");
+        assert_eq!(options["tracerConfig"]["withLog"], true);
+        assert_eq!(
+            options["stateOverrides"][format!("{signer:#x}")]["balance"],
+            "0x7b"
+        );
+        assert_eq!(
+            options["stateOverrides"][format!("{signer:#x}")]["nonce"],
+            "0x9"
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn spawn_json_rpc_mock<F>(handler: F) -> String
+where
+    F: Fn(&str, &serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rpc");
+    let addr = listener.local_addr().expect("mock addr");
+    let handler = std::sync::Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = match socket.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..header_end]);
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                            })
+                            .unwrap_or(0);
+                        let body_start = header_end + 4;
+                        if buf.len() >= body_start + content_length {
+                            let body = &buf[body_start..body_start + content_length];
+                            let request: serde_json::Value =
+                                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                            let id = request.get("id").cloned().unwrap_or(serde_json::json!(1));
+                            let method = request
+                                .get("method")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default();
+                            let params = request
+                                .get("params")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null);
+                            let response = match handler(method, &params) {
+                                Ok(result) => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": result
+                                }),
+                                Err(message) => serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": { "code": -32601, "message": message }
+                                }),
+                            };
+                            let payload = response.to_string();
+                            let http = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = socket.write_all(http.as_bytes()).await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
 }
 
 #[cfg(test)]
