@@ -19,7 +19,7 @@ Useful coverage includes config loading, decoder and planner unit tests, simulat
 
 Removed from this tree: integration files that only asserted local constants, such as checking that a three-string list has length 3 or that a `HashSet` insert is visible. Those files did not exercise the engine.
 
-JIT liquidity and bot-trapping handlers are stubs. Unit tests now assert that `try_jit_liquidity` returns no submission. That is a truth check, not a strategy-quality claim.
+JIT, sandwich, and bot-trapping unit tests check sizing, detection, and that dummy executors do not submit. Foundry tests cover `executeOpenBundle`, NFT receipt, and recorded-position unwind.
 
 Two tests in `tests/flashloan_build.rs` are ignored unless staging mainnet env vars are set. Do not run them as part of first boot.
 

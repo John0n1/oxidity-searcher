@@ -362,6 +362,10 @@ pub fn default_uniswap_v3_factory(chain_id: u64) -> Option<Address> {
     default_address_from_router_keys(chain_id, &["uniswap_v3_factory"])
 }
 
+pub fn default_uniswap_v3_position_manager(chain_id: u64) -> Option<Address> {
+    default_address_from_router_keys(chain_id, &["uniswap_v3_position_manager"])
+}
+
 pub fn default_uniswap_v4_pool_manager(chain_id: u64) -> Option<Address> {
     default_address_from_router_keys(
         chain_id,

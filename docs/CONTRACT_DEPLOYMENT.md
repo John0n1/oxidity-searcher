@@ -9,6 +9,8 @@ src = "data"
 
 This revival step does not deploy the contract or require a live executor. Shadow-mode boot can run with `flashloan_enabled = false`.
 
+JIT, V4 sandwich open, and bait need the source entries `executeOpenBundle`, `onERC721Received`, `captureMintedPosition`, `unwindRecordedPosition`, `swapAllV2`, and `swapAllV3`. The live executor does not have those entries until it is redeployed. `scripts/prepare_executor_deployment.sh` rebuilds artifacts and prints the deploy command without broadcasting.
+
 ## Compile
 
 ```bash

@@ -92,6 +92,62 @@ contract MockRouter {
     }
 }
 
+contract MockV2SellRouter {
+    function swapExactTokensForETH(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256
+    ) external returns (uint256[] memory amounts) {
+        require(MockToken(path[0]).transferFrom(msg.sender, address(this), amountIn), "pull");
+        require(amountIn >= amountOutMin, "min");
+        require(MockToken(path[path.length - 1]).transfer(to, amountIn), "pay");
+        amounts = new uint256[](2);
+        amounts[0] = amountIn;
+        amounts[1] = amountIn;
+    }
+
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256
+    ) external returns (uint256[] memory amounts) {
+        require(MockToken(path[0]).transferFrom(msg.sender, address(this), amountIn), "pull");
+        require(amountIn >= amountOutMin, "min");
+        require(MockToken(path[path.length - 1]).transfer(to, amountIn), "pay");
+        amounts = new uint256[](2);
+        amounts[0] = amountIn;
+        amounts[1] = amountIn;
+    }
+
+    receive() external payable {}
+}
+
+contract MockV3SellRouter {
+    struct ExactInputParams {
+        bytes path;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+    }
+
+    function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut) {
+        address tokenIn;
+        bytes calldata path = params.path;
+        assembly {
+            tokenIn := shr(96, calldataload(path.offset))
+        }
+        require(MockToken(tokenIn).transferFrom(msg.sender, address(this), params.amountIn), "pull");
+        require(params.amountIn >= params.amountOutMinimum, "min");
+        address tokenOut = address(bytes20(params.path[params.path.length - 20:]));
+        require(MockToken(tokenOut).transfer(params.recipient, params.amountIn), "pay");
+        return params.amountIn;
+    }
+}
+
 contract MockAavePool {
     MockToken public immutable token;
     uint256 public fee;
@@ -111,6 +167,91 @@ contract MockAavePool {
             IAaveFlashLoanSimpleReceiver(receiver).executeOperation(asset, amount, fee, receiver, params), "callback"
         );
         require(token.transferFrom(receiver, address(this), amount + fee), "repay");
+    }
+}
+
+contract MockPositionManager {
+    uint256 public nextId = 1;
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(uint256 => uint256)) public ownedIndex;
+    mapping(uint256 => address) public ownerOf;
+    mapping(uint256 => uint128) public liquidityOf;
+    mapping(address => uint256) public collected;
+
+    function mintTo(address recipient, uint128 liquidity) external returns (uint256 tokenId) {
+        tokenId = nextId++;
+        ownerOf[tokenId] = recipient;
+        liquidityOf[tokenId] = liquidity;
+        uint256 index = balanceOf[recipient];
+        ownedIndex[recipient][index] = tokenId;
+        balanceOf[recipient] = index + 1;
+        if (recipient.code.length > 0) {
+            (bool ok, bytes memory data) = recipient.call(
+                abi.encodeWithSignature(
+                    "onERC721Received(address,address,uint256,bytes)", msg.sender, address(0), tokenId, ""
+                )
+            );
+            require(ok && data.length >= 32, "erc721 receiver");
+            require(abi.decode(data, (bytes4)) == bytes4(0x150b7a02), "erc721 selector");
+        }
+    }
+
+    function tokenOfOwnerByIndex(address owner, uint256 index) external view returns (uint256) {
+        return ownedIndex[owner][index];
+    }
+
+    function positions(uint256 tokenId)
+        external
+        view
+        returns (
+            uint96,
+            address,
+            address,
+            address,
+            uint24,
+            int24,
+            int24,
+            uint128 liquidity,
+            uint256,
+            uint256,
+            uint128,
+            uint128
+        )
+    {
+        return (0, address(0), address(0), address(0), 0, 0, 0, liquidityOf[tokenId], 0, 0, 0, 0);
+    }
+
+    struct DecreaseLiquidityParams {
+        uint256 tokenId;
+        uint128 liquidity;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        uint256 deadline;
+    }
+
+    struct CollectParams {
+        uint256 tokenId;
+        address recipient;
+        uint128 amount0Max;
+        uint128 amount1Max;
+    }
+
+    function decreaseLiquidity(DecreaseLiquidityParams calldata params) external returns (uint256, uint256) {
+        require(ownerOf[params.tokenId] == msg.sender, "owner");
+        require(liquidityOf[params.tokenId] >= params.liquidity, "liquidity");
+        liquidityOf[params.tokenId] -= params.liquidity;
+        return (params.liquidity, params.liquidity);
+    }
+
+    function collect(CollectParams calldata params) external returns (uint256, uint256) {
+        collected[params.recipient] += 1;
+        return (1, 1);
+    }
+
+    function burn(uint256 tokenId) external {
+        require(ownerOf[tokenId] == msg.sender, "owner");
+        require(liquidityOf[tokenId] == 0, "liquidity");
+        ownerOf[tokenId] = address(0);
     }
 }
 
@@ -390,5 +531,121 @@ contract UnifiedHardenedExecutorTest {
         require(address(executor).balance == 0, "executor eth converted");
         require(address(this).balance == receiverEthBefore, "receiver eth unchanged");
         require(weth.balanceOf(address(this)) == receiverWethBefore, "receiver weth unchanged");
+    }
+
+    function testOpenBundleKeepsInventoryUntilClose() public {
+        weth.mint(address(executor), 4 ether);
+
+        address[] memory openTargets = new address[](1);
+        openTargets[0] = address(weth);
+        bytes[] memory openPayloads = new bytes[](1);
+        openPayloads[0] = abi.encodeCall(MockToken.transfer, (address(0xBEEF), 4 ether));
+        uint256[] memory openValues = new uint256[](1);
+
+        executor.executeOpenBundle(openTargets, openPayloads, openValues);
+        require(executor.positionOpen(), "position not marked open");
+        require(weth.balanceOf(address(executor)) == 0, "inventory stayed on executor");
+
+        address[] memory closeTargets = new address[](1);
+        closeTargets[0] = address(weth);
+        bytes[] memory closePayloads = new bytes[](1);
+        closePayloads[0] = abi.encodeCall(MockToken.mint, (address(executor), 4.2 ether));
+        uint256[] memory closeValues = new uint256[](1);
+        executor.executeBundle(closeTargets, closePayloads, closeValues, address(0), 0, false, address(0));
+        require(!executor.positionOpen(), "position stayed open");
+        require(weth.balanceOf(address(this)) == 0.2 ether, "close did not settle surplus");
+    }
+
+    function testExecuteBundleStillRejectsInventoryDrop() public {
+        weth.mint(address(executor), 2 ether);
+
+        address[] memory targets = new address[](1);
+        targets[0] = address(weth);
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(MockToken.transfer, (address(0xBEEF), 1 ether));
+        uint256[] memory values = new uint256[](1);
+
+        (bool ok,) = address(executor)
+            .call(
+                abi.encodeCall(
+                    UnifiedHardenedExecutor.executeBundle, (targets, payloads, values, address(0), 0, false, address(0))
+                )
+            );
+        require(!ok, "settled bundle allowed WETH to fall");
+        require(!executor.positionOpen(), "failed close marked a position");
+    }
+
+    function testCaptureAndUnwindRecordedPosition() public {
+        MockPositionManager manager = new MockPositionManager();
+
+        address[] memory openTargets = new address[](2);
+        openTargets[0] = address(manager);
+        openTargets[1] = address(executor);
+        bytes[] memory openPayloads = new bytes[](2);
+        openPayloads[0] = abi.encodeCall(MockPositionManager.mintTo, (address(executor), 1_000));
+        openPayloads[1] = abi.encodeCall(UnifiedHardenedExecutor.captureMintedPosition, (address(manager)));
+        uint256[] memory openValues = new uint256[](2);
+        executor.executeOpenBundle(openTargets, openPayloads, openValues);
+
+        require(executor.positionOpen(), "position not marked open");
+        require(executor.lastPositionTokenId() == 1, "token id not captured");
+        require(manager.balanceOf(address(executor)) == 1, "executor did not receive nft");
+
+        address[] memory closeTargets = new address[](1);
+        closeTargets[0] = address(executor);
+        bytes[] memory closePayloads = new bytes[](1);
+        closePayloads[0] = abi.encodeCall(UnifiedHardenedExecutor.unwindRecordedPosition, (block.timestamp + 60));
+        uint256[] memory closeValues = new uint256[](1);
+        executor.executeBundle(closeTargets, closePayloads, closeValues, address(0), 0, false, address(0));
+
+        require(!executor.positionOpen(), "position stayed open");
+        require(executor.lastPositionTokenId() == 0, "token id stayed recorded");
+        require(manager.ownerOf(1) == address(0), "position not burned");
+    }
+
+    function testOnERC721ReceivedSelector() public view {
+        require(
+            executor.onERC721Received(address(0), address(0), 1, "") == bytes4(0x150b7a02),
+            "receiver selector"
+        );
+    }
+
+    function testSwapAllV2SellsExecutorBalance() public {
+        MockToken token = new MockToken();
+        MockV2SellRouter router = new MockV2SellRouter();
+        token.mint(address(executor), 3 ether);
+        weth.mint(address(router), 3 ether);
+
+        address[] memory path = new address[](2);
+        path[0] = address(token);
+        path[1] = address(weth);
+
+        address[] memory targets = new address[](1);
+        targets[0] = address(executor);
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(UnifiedHardenedExecutor.swapAllV2, (address(router), path, 1, false));
+        uint256[] memory values = new uint256[](1);
+        executor.executeOpenBundle(targets, payloads, values);
+
+        require(token.balanceOf(address(executor)) == 0, "token unsold");
+        require(weth.balanceOf(address(executor)) == 3 ether, "weth not received");
+    }
+
+    function testSwapAllV3SellsExecutorBalance() public {
+        MockToken token = new MockToken();
+        MockV3SellRouter router = new MockV3SellRouter();
+        token.mint(address(executor), 2 ether);
+        weth.mint(address(router), 2 ether);
+
+        bytes memory path = abi.encodePacked(address(token), uint24(3000), address(weth));
+        address[] memory targets = new address[](1);
+        targets[0] = address(executor);
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(UnifiedHardenedExecutor.swapAllV3, (address(router), path, 1, true));
+        uint256[] memory values = new uint256[](1);
+        executor.executeOpenBundle(targets, payloads, values);
+
+        require(token.balanceOf(address(executor)) == 0, "token unsold");
+        require(weth.balanceOf(address(executor)) == 2 ether, "weth not received");
     }
 }

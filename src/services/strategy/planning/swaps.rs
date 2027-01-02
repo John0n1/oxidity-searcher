@@ -147,6 +147,10 @@ impl StrategyExecutor {
         ))
     }
 
+    pub(crate) fn v3_router_is_swap_router02(&self, router: Address) -> bool {
+        self.is_v3_router02(router)
+    }
+
     fn is_v3_router02(&self, router: Address) -> bool {
         constants::default_routers_for_chain(self.chain_id)
             .into_iter()

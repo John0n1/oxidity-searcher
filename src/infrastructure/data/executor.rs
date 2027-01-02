@@ -23,6 +23,24 @@ sol! {
             address balanceCheckToken
         ) external payable;
 
+        function executeOpenBundle(
+            address[] calldata targets,
+            bytes[] calldata payloads,
+            uint256[] calldata values
+        ) external payable;
+
+        function positionOpen() external view returns (bool);
+        function lastPositionTokenId() external view returns (uint256);
+        function lastPositionManager() external view returns (address);
+        function captureMintedPosition(address positionManager) external;
+        function unwindRecordedPosition(uint256 deadline) external;
+        function swapAllV2(address router, address[] calldata path, uint256 amountOutMin, bool unwrapNative) external;
+        function swapAllV3(address router, bytes calldata path, uint256 amountOutMinimum, bool router02) external;
+        function onERC721Received(address operator, address from, uint256 tokenId, bytes calldata data)
+            external
+            pure
+            returns (bytes4);
+
         function executeFlashLoan(
             address[] calldata assets,
             uint256[] calldata amounts,

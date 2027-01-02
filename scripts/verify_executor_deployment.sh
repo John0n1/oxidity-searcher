@@ -41,6 +41,10 @@ weth=$($cast_bin call "$executor" 'WETH()(address)' --rpc-url "$rpc_url")
 vault=$($cast_bin call "$executor" 'balancerVault()(address)' --rpc-url "$rpc_url")
 receiver=$($cast_bin call "$executor" 'profitReceiver()(address)' --rpc-url "$rpc_url")
 paused=$($cast_bin call "$executor" 'paused()(bool)' --rpc-url "$rpc_url")
+if ! position_open=$($cast_bin call "$executor" 'positionOpen()(bool)' --rpc-url "$rpc_url" 2>/dev/null); then
+  printf 'executor does not expose positionOpen; redeploy the source contract before JIT or bait\n' >&2
+  exit 1
+fi
 runtime_hash=$(printf '%s\n' "$code" | "$(dirname "$0")/keccak_hex.sh")
 
 [[ "${owner,,}" == "${expected_owner,,}" ]] || { printf 'owner mismatch: %s\n' "$owner" >&2; exit 1; }
@@ -48,5 +52,5 @@ runtime_hash=$(printf '%s\n' "$code" | "$(dirname "$0")/keccak_hex.sh")
 [[ "${vault,,}" == "${expected_vault,,}" ]] || { printf 'Balancer Vault mismatch: %s\n' "$vault" >&2; exit 1; }
 [[ "${receiver,,}" != "0x0000000000000000000000000000000000000000" ]] || { printf 'zero profit receiver\n' >&2; exit 1; }
 
-printf 'executor deployment verified\naddress=%s\nowner=%s\nweth=%s\nbalancer_vault=%s\nprofit_receiver=%s\npaused=%s\nruntime_code_keccak=%s\n' \
-  "$executor" "$owner" "$weth" "$vault" "$receiver" "$paused" "$runtime_hash"
+printf 'executor deployment verified\naddress=%s\nowner=%s\nweth=%s\nbalancer_vault=%s\nprofit_receiver=%s\npaused=%s\nposition_open=%s\nruntime_code_keccak=%s\n' \
+  "$executor" "$owner" "$weth" "$vault" "$receiver" "$paused" "$position_open" "$runtime_hash"

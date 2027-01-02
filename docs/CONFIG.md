@@ -88,7 +88,7 @@ Notes that match the code:
 
 - `simulation_backend` default is `debug_tracecall`. `eth_simulate`, `revm`, and `anvil` currently select the `eth_simulateV1` path.
 - `flashloan_provider` is a comma-separated list. Supported tokens include `auto`, `balancer`, `aavev3`, `dydx`, `makerdao`, `uniswapv2`, and `uniswapv3`. Uniswap V4 selection is handled in planner/runtime code when the executor and PoolManager are configured.
-- `sandwich_attacks_enabled` defaults to `true` in code if the field is unset. The example sets `false` for first boot. This revival does not add sandwich or front-run strategies.
+- `sandwich_attacks_enabled` defaults to `true` in code if the field is unset. The example sets `false` for first boot. When the flag is on, the searcher can size and simulate sandwich, front-run, and unguarded-swap traps. Shadow mode still does not broadcast.
 - Router discovery defaults to enabled with `router_discovery_auto_allow = false`.
 
 ## Other env names the runtime reads
