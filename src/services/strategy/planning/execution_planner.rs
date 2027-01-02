@@ -100,17 +100,18 @@ impl ExecutionPlanner {
             });
         }
 
-        // Prefer owned capital only when it can fund the complete requested size while preserving
-        // the gas/risk reserve. Otherwise use atomic borrowed principal. Route quotes and
-        // simulation still have final authority and can reject either plan.
+        // Prefer owned capital when it can fund the complete requested size while preserving
+        // the gas/risk reserve. Use flashloan only when own capital cannot fund that size.
+        // Route quotes and simulation still have final authority and can reject either plan.
         let best_plan = candidates
             .iter()
-            .find(|candidate| candidate.plan_type == PlanType::Flashloan)
+            .find(|candidate| {
+                candidate.plan_type == PlanType::OwnCapital && candidate.size_wei == requested_size
+            })
             .or_else(|| {
-                candidates.iter().find(|candidate| {
-                    candidate.plan_type == PlanType::OwnCapital
-                        && candidate.size_wei == requested_size
-                })
+                candidates
+                    .iter()
+                    .find(|candidate| candidate.plan_type == PlanType::Flashloan)
             })
             .or_else(|| candidates.first())
             .cloned();
@@ -153,6 +154,27 @@ mod tests {
             decision.best_plan.expect("plan").plan_type,
             PlanType::OwnCapital
         );
+    }
+
+    #[test]
+    fn prefers_owned_plan_when_wallet_covers_requested_size_even_if_flashloan_exists() {
+        let decision = ExecutionPlanner.plan(&input());
+        let plan = decision.best_plan.expect("plan");
+        assert_eq!(plan.plan_type, PlanType::OwnCapital);
+        assert_eq!(plan.size_wei, input().base_trade_hint);
+    }
+
+    #[test]
+    fn uses_partial_owned_plan_when_flashloan_is_unavailable() {
+        let mut input = input();
+        input.flashloan_available = false;
+        input.wallet_balance = U256::from(10_000_000_000_000_000u64);
+        input.base_trade_hint = U256::from(50_000_000_000_000_000u64);
+        let decision = ExecutionPlanner.plan(&input);
+        let plan = decision.best_plan.expect("plan");
+        assert_eq!(plan.plan_type, PlanType::OwnCapital);
+        assert!(plan.size_wei < input.base_trade_hint);
+        assert!(plan.size_wei <= input.wallet_balance);
     }
 
     #[test]

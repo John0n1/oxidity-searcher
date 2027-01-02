@@ -40,6 +40,7 @@ fn bundle_bytes(bundle: &[Vec<u8>]) -> usize {
 pub struct BundlePlan {
     pub front_run: Option<TransactionRequest>,
     pub approvals: Vec<TransactionRequest>,
+    pub follow_ups: Vec<TransactionRequest>,
     pub main: TransactionRequest,
     pub victims: Vec<Vec<u8>>,
 }
@@ -377,6 +378,13 @@ impl StrategyExecutor {
             new_raw.push(victim);
         }
 
+        for follow_up in plan.follow_ups {
+            let (raw, _) = self
+                .sign_planned_request(follow_up, &mut nonce, lease_end, "follow-up")
+                .await?;
+            new_raw.push(raw);
+        }
+
         let (raw, hash) = self
             .sign_planned_request(plan.main, &mut nonce, lease_end, "main")
             .await?;
@@ -636,6 +644,7 @@ mod tests {
         let plan = BundlePlan {
             front_run: Some(front_req),
             approvals: vec![approval_req],
+            follow_ups: Vec::new(),
             main: main_req,
             victims: vec![victim],
         };
@@ -667,6 +676,7 @@ mod tests {
                 12,
                 address!("1111111111111111111111111111111111111111"),
             )],
+            follow_ups: Vec::new(),
             main: request_with_nonce(10, address!("3333333333333333333333333333333333333333")),
             victims: Vec::new(),
         };
@@ -694,6 +704,7 @@ mod tests {
         let plan = BundlePlan {
             front_run: None,
             approvals: Vec::new(),
+            follow_ups: Vec::new(),
             main: request_with_nonce(12, address!("3333333333333333333333333333333333333333")),
             victims: Vec::new(),
         };
@@ -709,6 +720,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follow_up_nonce_outside_lease_is_rejected() {
+        let exec = dummy_executor_for_tests().await;
+        let lease = NonceLease {
+            block: 1,
+            base: 10,
+            count: 2,
+        };
+        let plan = BundlePlan {
+            front_run: None,
+            approvals: Vec::new(),
+            follow_ups: vec![request_with_nonce(
+                12,
+                address!("2222222222222222222222222222222222222222"),
+            )],
+            main: request_with_nonce(10, address!("3333333333333333333333333333333333333333")),
+            victims: vec![vec![0u8; 1]],
+        };
+
+        let res = exec.merge_and_send_bundle(plan, Vec::new(), lease).await;
+        let err = match res {
+            Ok(_) => panic!("follow-up nonce outside lease should fail"),
+            Err(AppError::Connection(_)) => return,
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AppError::Strategy(msg) if msg.contains("follow-up nonce outside lease"))
+        );
+    }
+
+    #[tokio::test]
     async fn single_merge_over_flashbots_tx_count_is_rejected() {
         let exec = dummy_executor_for_tests().await;
         let lease = NonceLease {
@@ -719,6 +760,7 @@ mod tests {
         let plan = BundlePlan {
             front_run: None,
             approvals: Vec::new(),
+            follow_ups: Vec::new(),
             main: request_with_nonce(10, address!("3333333333333333333333333333333333333333")),
             victims: vec![vec![0u8; 1]; FLASHBOTS_MAX_TXS],
         };
