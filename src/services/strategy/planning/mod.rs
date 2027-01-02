@@ -93,6 +93,7 @@ pub struct FrontRunTx {
     pub value: U256,
     pub request: TransactionRequest,
     pub expected_tokens: U256,
+    pub min_tokens: U256,
     pub input_token: Address,
     pub input_amount: U256,
 }
@@ -1488,6 +1489,9 @@ impl StrategyExecutor {
             value: tx_value,
             request,
             expected_tokens,
+            min_tokens: expected_tokens
+                .saturating_mul(U256::from(10_000u64 - self.effective_slippage_bps()))
+                / U256::from(10_000u64),
             input_token,
             input_amount: amount_in,
         }))
@@ -1588,6 +1592,7 @@ impl StrategyExecutor {
             value: amount_in,
             request,
             expected_tokens,
+            min_tokens: min_out,
             input_token: self.wrapped_native,
             input_amount: amount_in,
         }))
@@ -1667,6 +1672,355 @@ impl StrategyExecutor {
             flashloan_premium: U256::ZERO,
             flashloan_overhead_gas: 0,
             router_kind: RouterKind::V4Like,
+            capital_value: U256::ZERO,
+            leading_requests: Vec::new(),
+            route_plan: None,
+        })
+    }
+
+    pub(crate) async fn build_bait_open_and_close(
+        &self,
+        observed: &ObservedSwap,
+        gas_fees: &GasFees,
+        wallet_balance: U256,
+        gas_limit_hint: u64,
+        open_nonce: u64,
+        close_nonce: u64,
+    ) -> Result<Option<(FrontRunTx, BackrunTx)>, AppError> {
+        let Some(executor) = self.executor else {
+            return Ok(None);
+        };
+        if !self.executor_supports_open_bundle(executor).await {
+            return Ok(None);
+        }
+        if observed.router_kind == RouterKind::V4Like {
+            let Some(front) = self
+                .build_front_run_tx(
+                    observed,
+                    gas_fees,
+                    wallet_balance,
+                    gas_limit_hint,
+                    open_nonce,
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let close = self
+                .build_backrun_tx(
+                    observed,
+                    gas_fees,
+                    wallet_balance,
+                    gas_limit_hint,
+                    Some(front.min_tokens),
+                    false,
+                    close_nonce,
+                )
+                .await?;
+            return Ok(Some((front, close)));
+        }
+        if observed.path.first().copied() != Some(self.wrapped_native) || observed.path.len() < 2 {
+            return Ok(None);
+        }
+        let Some(front) = self
+            .build_executor_bait_open(
+                observed,
+                gas_fees,
+                wallet_balance,
+                gas_limit_hint,
+                open_nonce,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let close = self
+            .build_executor_bait_close(
+                observed,
+                gas_fees,
+                front.min_tokens,
+                gas_limit_hint,
+                close_nonce,
+            )
+            .await?;
+        Ok(Some((front, close)))
+    }
+
+    async fn bait_sized_amount(
+        &self,
+        observed: &ObservedSwap,
+        gas_fees: &GasFees,
+        wallet_balance: U256,
+        gas_limit_hint: u64,
+    ) -> Result<Option<U256>, AppError> {
+        let spendable = Self::front_run_spendable_capital(
+            wallet_balance,
+            gas_limit_hint,
+            gas_fees.max_fee_per_gas,
+        );
+        if spendable.is_zero() {
+            return Ok(None);
+        }
+        let target = target_token(&observed.path, self.wrapped_native)
+            .ok_or_else(|| AppError::Strategy("Unable to derive bait target token".into()))?;
+        let execution_cost = U256::from(gas_limit_hint.max(210_000).saturating_mul(2))
+            .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
+        let amount = match observed.router_kind {
+            RouterKind::V2Like => {
+                let Some(reserves) = self
+                    .reserve_cache
+                    .reserves_for_pair(self.wrapped_native, target)
+                else {
+                    return Ok(None);
+                };
+                let (reserve_in, reserve_out) = if reserves.token0 == self.wrapped_native {
+                    (reserves.reserve0, reserves.reserve1)
+                } else {
+                    (reserves.reserve1, reserves.reserve0)
+                };
+                let Some(sized) = Self::v2_sandwich_size_clearing_cost(
+                    observed.amount_in,
+                    spendable,
+                    reserve_in,
+                    reserve_out,
+                    execution_cost,
+                ) else {
+                    return Ok(None);
+                };
+                sized
+            }
+            RouterKind::V3Like | RouterKind::V4Like => match self
+                .pool_backrun_value(
+                    observed,
+                    spendable,
+                    self.effective_slippage_bps(),
+                    gas_limit_hint,
+                    gas_fees,
+                )
+                .await?
+            {
+                Some(sized) if !sized.is_zero() && sized <= spendable => sized,
+                _ => spendable,
+            },
+        };
+        if amount.is_zero() || amount > spendable {
+            Ok(None)
+        } else {
+            Ok(Some(amount))
+        }
+    }
+
+    async fn build_executor_bait_open(
+        &self,
+        observed: &ObservedSwap,
+        gas_fees: &GasFees,
+        wallet_balance: U256,
+        gas_limit_hint: u64,
+        nonce: u64,
+    ) -> Result<Option<FrontRunTx>, AppError> {
+        let Some(executor) = self.executor else {
+            return Ok(None);
+        };
+        let Some(amount_in) = self
+            .bait_sized_amount(observed, gas_fees, wallet_balance, gas_limit_hint)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let target = target_token(&observed.path, self.wrapped_native)
+            .ok_or_else(|| AppError::Strategy("Unable to derive bait target token".into()))?;
+        let router = self.execution_router(observed);
+        let expected_tokens = match observed.router_kind {
+            RouterKind::V2Like => self
+                .quote_v2_path_with_router_fallback(
+                    router,
+                    &[self.wrapped_native, target],
+                    amount_in,
+                )
+                .await
+                .unwrap_or(U256::ZERO),
+            RouterKind::V3Like => {
+                let path = observed
+                    .v3_path
+                    .clone()
+                    .or_else(|| encode_v3_path(&observed.path, &observed.v3_fees))
+                    .ok_or_else(|| AppError::Strategy("Unable to encode bait V3 path".into()))?;
+                self.quote_v3_path(&path, amount_in)
+                    .await
+                    .unwrap_or(U256::ZERO)
+            }
+            RouterKind::V4Like => return Ok(None),
+        };
+        if expected_tokens.is_zero() {
+            return Ok(None);
+        }
+        let min_tokens = expected_tokens
+            .saturating_mul(U256::from(10_000u64 - self.effective_slippage_bps()))
+            / U256::from(10_000u64);
+        let mut targets = vec![self.wrapped_native];
+        let mut payloads = vec![Bytes::from(vec![0xd0, 0xe3, 0x0d, 0xb0])];
+        let mut values = vec![amount_in];
+        targets.push(executor);
+        payloads.push(Bytes::from(
+            UnifiedHardenedExecutor::safeApproveCall {
+                token: self.wrapped_native,
+                spender: router,
+                amount: amount_in,
+            }
+            .abi_encode(),
+        ));
+        values.push(U256::ZERO);
+        let swap_payload = match observed.router_kind {
+            RouterKind::V2Like => Bytes::from(self.reserve_cache.build_v2_swap_payload(
+                vec![self.wrapped_native, target],
+                amount_in,
+                min_tokens,
+                executor,
+                true,
+                self.wrapped_native,
+            )),
+            RouterKind::V3Like => {
+                let path = observed
+                    .v3_path
+                    .clone()
+                    .or_else(|| encode_v3_path(&observed.path, &observed.v3_fees))
+                    .ok_or_else(|| AppError::Strategy("Unable to encode bait V3 path".into()))?;
+                Bytes::from(
+                    self.build_v3_swap_payload(router, path, amount_in, min_tokens, executor),
+                )
+            }
+            RouterKind::V4Like => return Ok(None),
+        };
+        targets.push(router);
+        payloads.push(swap_payload);
+        values.push(U256::ZERO);
+        targets.push(executor);
+        payloads.push(Bytes::from(
+            UnifiedHardenedExecutor::safeApproveCall {
+                token: self.wrapped_native,
+                spender: router,
+                amount: U256::ZERO,
+            }
+            .abi_encode(),
+        ));
+        values.push(U256::ZERO);
+        let open_call = UnifiedHardenedExecutor::executeOpenBundleCall {
+            targets,
+            payloads,
+            values,
+        };
+        let (raw, request, hash) = self
+            .sign_swap_request(
+                executor,
+                gas_limit_hint.max(450_000),
+                amount_in,
+                gas_fees.max_fee_per_gas,
+                gas_fees.max_priority_fee_per_gas,
+                nonce,
+                open_call.abi_encode(),
+                AccessList::default(),
+            )
+            .await?;
+        Ok(Some(FrontRunTx {
+            raw,
+            hash,
+            to: executor,
+            value: amount_in,
+            request,
+            expected_tokens,
+            min_tokens,
+            input_token: self.wrapped_native,
+            input_amount: amount_in,
+        }))
+    }
+
+    async fn build_executor_bait_close(
+        &self,
+        observed: &ObservedSwap,
+        gas_fees: &GasFees,
+        min_tokens: U256,
+        gas_limit_hint: u64,
+        nonce: u64,
+    ) -> Result<BackrunTx, AppError> {
+        let executor = self.executor.ok_or_else(|| {
+            AppError::Strategy("Bait close requires a configured executor".into())
+        })?;
+        let target = target_token(&observed.path, self.wrapped_native)
+            .ok_or_else(|| AppError::Strategy("Unable to derive bait target token".into()))?;
+        let router = self.execution_router(observed);
+        let expected_out = match observed.router_kind {
+            RouterKind::V2Like => self
+                .quote_v2_path_with_router_fallback(
+                    router,
+                    &[target, self.wrapped_native],
+                    min_tokens,
+                )
+                .await
+                .unwrap_or(U256::ZERO),
+            RouterKind::V3Like => {
+                let path = reverse_v3_path(&observed.path, &observed.v3_fees)
+                    .ok_or_else(|| AppError::Strategy("Unable to reverse bait V3 path".into()))?;
+                self.quote_v3_path(&path, min_tokens)
+                    .await
+                    .unwrap_or(U256::ZERO)
+            }
+            RouterKind::V4Like => {
+                return Err(AppError::Strategy(
+                    "V4 bait close uses the V4 backrun".into(),
+                ));
+            }
+        };
+        let min_out = expected_out
+            .saturating_mul(U256::from(10_000u64 - self.effective_slippage_bps()))
+            / U256::from(10_000u64);
+        let close_payload = match observed.router_kind {
+            RouterKind::V2Like => UnifiedHardenedExecutor::swapAllV2Call {
+                router,
+                path: vec![target, self.wrapped_native],
+                amountOutMin: min_out.max(U256::from(1u64)),
+                unwrapNative: true,
+            }
+            .abi_encode(),
+            RouterKind::V3Like => {
+                let path = reverse_v3_path(&observed.path, &observed.v3_fees)
+                    .ok_or_else(|| AppError::Strategy("Unable to reverse bait V3 path".into()))?;
+                UnifiedHardenedExecutor::swapAllV3Call {
+                    router,
+                    path: Bytes::from(path),
+                    amountOutMinimum: min_out.max(U256::from(1u64)),
+                    router02: self.v3_router_is_swap_router02(router),
+                }
+                .abi_encode()
+            }
+            RouterKind::V4Like => {
+                return Err(AppError::Strategy(
+                    "V4 bait close uses the V4 backrun".into(),
+                ));
+            }
+        };
+        let (to, raw, request, hash) = self
+            .build_atomic_executor_callbacks_tx(
+                vec![(executor, Bytes::from(close_payload), U256::ZERO)],
+                U256::ZERO,
+                gas_fees,
+                gas_limit_hint,
+                nonce,
+            )
+            .await?;
+        Ok(BackrunTx {
+            raw,
+            hash,
+            to,
+            value: U256::ZERO,
+            request,
+            expected_out,
+            expected_out_token: self.wrapped_native,
+            unwrap_to_native: observed.router_kind == RouterKind::V2Like,
+            uses_flashloan: false,
+            flashloan_principal: U256::ZERO,
+            flashloan_premium: U256::ZERO,
+            flashloan_overhead_gas: 0,
+            router_kind: observed.router_kind,
             capital_value: U256::ZERO,
             leading_requests: Vec::new(),
             route_plan: None,

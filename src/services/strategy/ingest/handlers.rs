@@ -1296,16 +1296,8 @@ impl StrategyExecutor {
             return Ok(None);
         }
 
-        let other_balance = self
-            .jit_other_token_balance(plan.other_token, executor)
-            .await;
         let close = match self
-            .finish_jit_close_request(
-                &plan,
-                &gas_fees,
-                lease.base.saturating_add(1),
-                other_balance,
-            )
+            .finish_jit_close_request(&plan, &gas_fees, lease.base.saturating_add(1))
             .await
         {
             Ok(Some(close)) => close,
@@ -1437,36 +1429,28 @@ impl StrategyExecutor {
         if !self.executor_supports_open_bundle(executor).await {
             return Ok(None);
         }
-        if observed.path.first().copied() != Some(self.wrapped_native) || observed.path.len() < 2 {
+        if observed.router_kind != RouterKind::V4Like
+            && (observed.path.first().copied() != Some(self.wrapped_native)
+                || observed.path.len() < 2)
+        {
             return Ok(None);
         }
         let (gas_fees, wallet_balance) = match self.per_block_inputs().await {
             Ok(inputs) => inputs,
             Err(_) => return Ok(None),
         };
-        let spendable = StrategyExecutor::front_run_spendable_capital(
-            wallet_balance,
-            tx.gas_limit(),
-            gas_fees.max_fee_per_gas,
-        );
-        if spendable.is_zero() {
-            return Ok(None);
-        }
-        let bait_size = spendable / U256::from(4u64);
-        if bait_size.is_zero() {
-            return Ok(None);
-        }
         let lease = match self.lease_nonces(2).await {
             Ok(lease) => lease,
             Err(_) => return Ok(None),
         };
-        let Some(front) = self
-            .build_front_run_tx(
+        let Some((front, backrun)) = self
+            .build_bait_open_and_close(
                 observed,
                 &gas_fees,
                 wallet_balance,
                 tx.gas_limit(),
                 lease.base,
+                lease.base.saturating_add(1),
             )
             .await
             .ok()
@@ -1475,38 +1459,7 @@ impl StrategyExecutor {
             self.release_unsubmitted_nonce_lease(&lease).await;
             return Ok(None);
         };
-        let bait_open = if front.to == executor {
-            front.request.clone()
-        } else {
-            match self
-                .wrap_signer_swap_as_open_bundle(&front, executor, &gas_fees, lease.base)
-                .await
-            {
-                Ok(request) => request,
-                Err(_) => {
-                    self.release_unsubmitted_nonce_lease(&lease).await;
-                    return Ok(None);
-                }
-            }
-        };
-        let backrun = match self
-            .build_backrun_tx(
-                observed,
-                &gas_fees,
-                wallet_balance,
-                tx.gas_limit(),
-                Some(front.expected_tokens),
-                false,
-                lease.base.saturating_add(1),
-            )
-            .await
-        {
-            Ok(backrun) => backrun,
-            Err(_) => {
-                self.release_unsubmitted_nonce_lease(&lease).await;
-                return Ok(None);
-            }
-        };
+        let bait_open = front.request.clone();
         let bundle = vec![
             bait_open.clone(),
             tx.clone().into_request(),
@@ -1535,7 +1488,6 @@ impl StrategyExecutor {
             self.release_unsubmitted_nonce_lease(&lease).await;
             return Ok(None);
         }
-        let _ = bait_size;
         let opportunity_id = format!("{:#x}", tx.tx_hash());
         let estimate_id = format!("{}:bait:{opportunity_id}", self.chain_id);
         if self.dry_run {
@@ -1577,34 +1529,6 @@ impl StrategyExecutor {
             }
         };
         Ok(Some(format!("{:#x}", sent.main)))
-    }
-
-    async fn wrap_signer_swap_as_open_bundle(
-        &self,
-        front: &FrontRunTx,
-        executor: Address,
-        gas_fees: &GasFees,
-        nonce: u64,
-    ) -> Result<TransactionRequest, AppError> {
-        let input = front.request.input.input().cloned().unwrap_or_default();
-        let open_call = UnifiedHardenedExecutor::executeOpenBundleCall {
-            targets: vec![front.to],
-            payloads: vec![input],
-            values: vec![front.value],
-        };
-        let (_raw, request, _) = self
-            .sign_swap_request(
-                executor,
-                front.request.gas.unwrap_or(450_000),
-                front.value,
-                gas_fees.max_fee_per_gas,
-                gas_fees.max_priority_fee_per_gas,
-                nonce,
-                open_call.abi_encode(),
-                alloy::eips::eip2930::AccessList::default(),
-            )
-            .await?;
-        Ok(request)
     }
 
     pub(in crate::services::strategy) async fn try_bot_trapping_bait_arb(
@@ -3622,9 +3546,10 @@ impl StrategyExecutor {
                     .await?,
                 );
             }
-            if self
-                .needs_approval(target_token, exec_router, f.expected_tokens)
-                .await?
+            if f.to != self.executor.unwrap_or(Address::ZERO)
+                && self
+                    .needs_approval(target_token, exec_router, f.expected_tokens)
+                    .await?
             {
                 approvals.push(
                     self.build_approval_tx(
@@ -3668,7 +3593,13 @@ impl StrategyExecutor {
                 &gas_fees,
                 trade_balance,
                 gas_limit_hint,
-                front_run.as_ref().map(|f| f.expected_tokens),
+                front_run.as_ref().map(|f| {
+                    if observed_swap.router_kind == RouterKind::V4Like {
+                        f.min_tokens
+                    } else {
+                        f.expected_tokens
+                    }
+                }),
                 use_flashloan,
                 0,
             )
@@ -4861,6 +4792,7 @@ mod tests {
             value: U256::ZERO,
             request: TransactionRequest::default(),
             expected_tokens: U256::ZERO,
+            min_tokens: U256::ZERO,
             input_token: Address::ZERO,
             input_amount: U256::ZERO,
         });

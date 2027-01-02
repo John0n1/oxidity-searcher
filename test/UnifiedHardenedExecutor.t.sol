@@ -92,6 +92,62 @@ contract MockRouter {
     }
 }
 
+contract MockV2SellRouter {
+    function swapExactTokensForETH(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256
+    ) external returns (uint256[] memory amounts) {
+        require(MockToken(path[0]).transferFrom(msg.sender, address(this), amountIn), "pull");
+        require(amountIn >= amountOutMin, "min");
+        require(MockToken(path[path.length - 1]).transfer(to, amountIn), "pay");
+        amounts = new uint256[](2);
+        amounts[0] = amountIn;
+        amounts[1] = amountIn;
+    }
+
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256
+    ) external returns (uint256[] memory amounts) {
+        require(MockToken(path[0]).transferFrom(msg.sender, address(this), amountIn), "pull");
+        require(amountIn >= amountOutMin, "min");
+        require(MockToken(path[path.length - 1]).transfer(to, amountIn), "pay");
+        amounts = new uint256[](2);
+        amounts[0] = amountIn;
+        amounts[1] = amountIn;
+    }
+
+    receive() external payable {}
+}
+
+contract MockV3SellRouter {
+    struct ExactInputParams {
+        bytes path;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+    }
+
+    function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut) {
+        address tokenIn;
+        bytes calldata path = params.path;
+        assembly {
+            tokenIn := shr(96, calldataload(path.offset))
+        }
+        require(MockToken(tokenIn).transferFrom(msg.sender, address(this), params.amountIn), "pull");
+        require(params.amountIn >= params.amountOutMinimum, "min");
+        address tokenOut = address(bytes20(params.path[params.path.length - 20:]));
+        require(MockToken(tokenOut).transfer(params.recipient, params.amountIn), "pay");
+        return params.amountIn;
+    }
+}
+
 contract MockAavePool {
     MockToken public immutable token;
     uint256 public fee;
@@ -552,5 +608,44 @@ contract UnifiedHardenedExecutorTest {
             executor.onERC721Received(address(0), address(0), 1, "") == bytes4(0x150b7a02),
             "receiver selector"
         );
+    }
+
+    function testSwapAllV2SellsExecutorBalance() public {
+        MockToken token = new MockToken();
+        MockV2SellRouter router = new MockV2SellRouter();
+        token.mint(address(executor), 3 ether);
+        weth.mint(address(router), 3 ether);
+
+        address[] memory path = new address[](2);
+        path[0] = address(token);
+        path[1] = address(weth);
+
+        address[] memory targets = new address[](1);
+        targets[0] = address(executor);
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(UnifiedHardenedExecutor.swapAllV2, (address(router), path, 1, false));
+        uint256[] memory values = new uint256[](1);
+        executor.executeOpenBundle(targets, payloads, values);
+
+        require(token.balanceOf(address(executor)) == 0, "token unsold");
+        require(weth.balanceOf(address(executor)) == 3 ether, "weth not received");
+    }
+
+    function testSwapAllV3SellsExecutorBalance() public {
+        MockToken token = new MockToken();
+        MockV3SellRouter router = new MockV3SellRouter();
+        token.mint(address(executor), 2 ether);
+        weth.mint(address(router), 2 ether);
+
+        bytes memory path = abi.encodePacked(address(token), uint24(3000), address(weth));
+        address[] memory targets = new address[](1);
+        targets[0] = address(executor);
+        bytes[] memory payloads = new bytes[](1);
+        payloads[0] = abi.encodeCall(UnifiedHardenedExecutor.swapAllV3, (address(router), path, 1, true));
+        uint256[] memory values = new uint256[](1);
+        executor.executeOpenBundle(targets, payloads, values);
+
+        require(token.balanceOf(address(executor)) == 0, "token unsold");
+        require(weth.balanceOf(address(executor)) == 2 ether, "weth not received");
     }
 }

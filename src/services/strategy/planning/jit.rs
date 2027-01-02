@@ -113,10 +113,6 @@ sol! {
         function deposit() external payable;
     }
 
-    #[sol(rpc)]
-    contract JitErc20 {
-        function balanceOf(address account) external view returns (uint256);
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -125,7 +121,6 @@ pub(crate) struct JitPlan {
     pub capital: U256,
     pub estimated_fee_wei: U256,
     pub other_token: Address,
-    pub other_amount: U256,
     pub fee: u32,
 }
 
@@ -170,6 +165,106 @@ pub(crate) fn jit_own_capital_size(
         U256::from(open_gas.saturating_add(close_gas)).saturating_mul(U256::from(max_fee_per_gas));
     let sized = StrategyExecutor::own_capital_size_cap(wallet_balance, gas_reserve, true);
     if sized.is_zero() { None } else { Some(sized) }
+}
+
+const Q96: u32 = 96;
+const MIN_TICK: i32 = -887_272;
+const MAX_TICK: i32 = 887_272;
+
+fn hex_u256(hex: &str) -> Option<U256> {
+    U256::from_str_radix(hex, 16).ok()
+}
+
+pub(crate) fn sqrt_ratio_at_tick(tick: i32) -> Option<U256> {
+    if !(MIN_TICK..=MAX_TICK).contains(&tick) {
+        return None;
+    }
+    let abs_tick = tick.unsigned_abs();
+    let mut ratio = if abs_tick & 0x1 != 0 {
+        hex_u256("fffcb933bd6fad37aa2d162d1a594001")?
+    } else {
+        U256::from(1u8) << 128
+    };
+    const STEPS: [(u32, &str); 19] = [
+        (0x2, "fff97272373d413259a46990580e213a"),
+        (0x4, "fff2e50f5f656932ef12357cf3c7fdcc"),
+        (0x8, "ffe5caca7e10e4e61c3624eaa0941cd0"),
+        (0x10, "ffcb9843d60f6159c9db58835c926644"),
+        (0x20, "ff973b41fa98c081472e6896dfb254c0"),
+        (0x40, "ff2ea16466c96a3843ec78b326b52861"),
+        (0x80, "fe5dee046a99a2a811c461f1969c3053"),
+        (0x100, "fcbe86c7900a88aedcffc83b479aa3a4"),
+        (0x200, "f987a7253ac413176f2b074cf7815e54"),
+        (0x400, "f3392b0822b70005940c7a398e4b70f3"),
+        (0x800, "e7159475a2c29b7443b29c7fa6e889d9"),
+        (0x1000, "d097f3bdfd2022b8845ad8f792aa5825"),
+        (0x2000, "a9f746462d870fdf8a65dc1f90e061e5"),
+        (0x4000, "70d869a156d2a1b890bb3df62baf32f7"),
+        (0x8000, "31be135f97d08fd981231505542fcfa6"),
+        (0x10000, "9aa508b5b7a84e1c677de54f3e99bc9"),
+        (0x20000, "5d6af8dedb81196699c329225ee604"),
+        (0x40000, "2216e584f5fa1ea926041bedfe98"),
+        (0x80000, "48a170391f7dc42444e8fa2"),
+    ];
+    for (bit, hex) in STEPS {
+        if abs_tick & bit != 0 {
+            ratio = ratio.checked_mul(hex_u256(hex)?)? >> 128;
+        }
+    }
+    if tick > 0 {
+        ratio = U256::MAX / ratio;
+    }
+    let shifted = ratio >> 32;
+    let mask = (U256::from(1u8) << 32) - U256::from(1u8);
+    let round_up = if ratio & mask == U256::ZERO {
+        U256::ZERO
+    } else {
+        U256::from(1u8)
+    };
+    Some(shifted + round_up)
+}
+
+pub(crate) fn jit_liquidity_for_amounts(
+    sqrt_price_x96: U256,
+    tick_lower: i32,
+    tick_upper: i32,
+    amount0: U256,
+    amount1: U256,
+) -> Option<u128> {
+    let sqrt_lower = sqrt_ratio_at_tick(tick_lower)?;
+    let sqrt_upper = sqrt_ratio_at_tick(tick_upper)?;
+    if sqrt_lower >= sqrt_upper || sqrt_price_x96.is_zero() {
+        return None;
+    }
+    let liquidity = if sqrt_price_x96 <= sqrt_lower {
+        liquidity_for_amount0(sqrt_lower, sqrt_upper, amount0)?
+    } else if sqrt_price_x96 >= sqrt_upper {
+        liquidity_for_amount1(sqrt_lower, sqrt_upper, amount1)?
+    } else {
+        let liq0 = liquidity_for_amount0(sqrt_price_x96, sqrt_upper, amount0)?;
+        let liq1 = liquidity_for_amount1(sqrt_lower, sqrt_price_x96, amount1)?;
+        liq0.min(liq1)
+    };
+    u128::try_from(liquidity).ok().filter(|value| *value > 0)
+}
+
+fn liquidity_for_amount0(sqrt_a: U256, sqrt_b: U256, amount0: U256) -> Option<U256> {
+    if sqrt_a >= sqrt_b || amount0.is_zero() {
+        return None;
+    }
+    let intermediate = sqrt_a.checked_mul(sqrt_b)? >> Q96;
+    amount0
+        .checked_mul(intermediate)?
+        .checked_div(sqrt_b - sqrt_a)
+}
+
+fn liquidity_for_amount1(sqrt_a: U256, sqrt_b: U256, amount1: U256) -> Option<U256> {
+    if sqrt_a >= sqrt_b || amount1.is_zero() {
+        return None;
+    }
+    amount1
+        .checked_shl(Q96 as usize)?
+        .checked_div(sqrt_b - sqrt_a)
 }
 
 pub(crate) fn estimate_jit_fee_wei(
@@ -287,7 +382,18 @@ impl StrategyExecutor {
         } else {
             (other_amount, half)
         };
-        let estimated_fee = estimate_jit_fee_wei(observed.amount_in, fee, 1, pool_liquidity.max(1));
+        let sqrt_price = U256::from(slot0.sqrtPriceX96);
+        let Some(our_liquidity) =
+            jit_liquidity_for_amounts(sqrt_price, tick_lower, tick_upper, amount0, amount1)
+        else {
+            return Ok(None);
+        };
+        let estimated_fee = estimate_jit_fee_wei(
+            observed.amount_in,
+            fee,
+            our_liquidity,
+            pool_liquidity.max(1),
+        );
         let execution_cost = U256::from(gas_limit_hint.max(350_000).saturating_mul(2))
             .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
         if !jit_fee_clears_cost(estimated_fee, execution_cost) {
@@ -402,7 +508,6 @@ impl StrategyExecutor {
             capital,
             estimated_fee_wei: estimated_fee,
             other_token: other,
-            other_amount,
             fee,
         }))
     }
@@ -433,7 +538,6 @@ impl StrategyExecutor {
         plan: &JitPlan,
         gas_fees: &GasFees,
         close_nonce: u64,
-        other_balance: U256,
     ) -> Result<Option<TransactionRequest>, AppError> {
         let Some(executor) = self.executor else {
             return Ok(None);
@@ -442,11 +546,6 @@ impl StrategyExecutor {
         let v3_router = self
             .exec_router_v3
             .ok_or_else(|| AppError::Strategy("No canonical V3 execution router".into()))?;
-        let swap_amount = if other_balance.is_zero() {
-            plan.other_amount
-        } else {
-            other_balance
-        };
         let mut targets = Vec::new();
         let mut payloads = Vec::new();
         let mut values = Vec::new();
@@ -459,33 +558,17 @@ impl StrategyExecutor {
         ));
         values.push(U256::ZERO);
         if let Some(path) = encode_v3_path(&[plan.other_token, self.wrapped_native], &[plan.fee]) {
-            Self::push_executor_approve(
-                &mut targets,
-                &mut payloads,
-                &mut values,
-                executor,
-                plan.other_token,
-                v3_router,
-                swap_amount,
-            );
-            targets.push(v3_router);
-            payloads.push(Bytes::from(self.build_v3_swap_payload(
-                v3_router,
-                path,
-                swap_amount,
-                U256::from(1u64),
-                executor,
-            )));
+            targets.push(executor);
+            payloads.push(Bytes::from(
+                UnifiedHardenedExecutor::swapAllV3Call {
+                    router: v3_router,
+                    path: Bytes::from(path),
+                    amountOutMinimum: U256::from(1u64),
+                    router02: self.v3_router_is_swap_router02(v3_router),
+                }
+                .abi_encode(),
+            ));
             values.push(U256::ZERO);
-            Self::push_executor_approve(
-                &mut targets,
-                &mut payloads,
-                &mut values,
-                executor,
-                plan.other_token,
-                v3_router,
-                U256::ZERO,
-            );
         }
         let close_call = UnifiedHardenedExecutor::executeBundleCall {
             targets,
@@ -509,14 +592,6 @@ impl StrategyExecutor {
             )
             .await?;
         Ok(Some(request))
-    }
-
-    pub(crate) async fn jit_other_token_balance(&self, token: Address, executor: Address) -> U256 {
-        JitErc20::new(token, self.http_provider.clone())
-            .balanceOf(executor)
-            .call()
-            .await
-            .unwrap_or(U256::ZERO)
     }
 }
 
@@ -551,5 +626,26 @@ mod tests {
             U256::from(2_000u64),
             U256::from(1_000u64)
         ));
+    }
+
+    #[test]
+    fn jit_tick_math_matches_uniswap_anchors() {
+        assert_eq!(sqrt_ratio_at_tick(0), Some(U256::from(1u8) << 96));
+        let liquidity = jit_liquidity_for_amounts(
+            U256::from(1u8) << 96,
+            -60,
+            60,
+            U256::from(1_000_000_000_000_000_000u64),
+            U256::from(1_000_000_000_000_000_000u64),
+        )
+        .expect("liquidity");
+        assert!(liquidity > 1);
+        let fee = estimate_jit_fee_wei(
+            U256::from(10_000_000_000_000_000_000u64),
+            3_000,
+            liquidity,
+            liquidity,
+        );
+        assert!(fee > U256::ZERO);
     }
 }

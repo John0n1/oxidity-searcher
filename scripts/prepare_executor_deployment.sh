@@ -15,7 +15,7 @@ runtime_bytes=$(jq -r '.deployedBytecode.object' "$artifact" | awk '{print (leng
 printf '\nprepared executor deployment (not broadcast)\n'
 printf 'source=data/UnifiedHardenedExecutor.sol\n'
 printf 'runtime_bytes=%s\n' "$runtime_bytes"
-printf 'required_entries=executeOpenBundle,positionOpen,onERC721Received,captureMintedPosition,unwindRecordedPosition\n'
+printf 'required_entries=executeOpenBundle,positionOpen,onERC721Received,captureMintedPosition,unwindRecordedPosition,swapAllV2,swapAllV3\n'
 printf 'live_executor_missing_until_redeploy=true\n'
 printf '\nWhen a deploy key is available, the operator can run:\n'
 printf 'forge create --rpc-url "$HTTP_PROVIDER" --private-key "$OXIDITY_WALLET_PRIVATE_KEY" \\\n'

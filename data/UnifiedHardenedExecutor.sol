@@ -59,6 +59,47 @@ interface INonfungiblePositionManager {
     function burn(uint256 tokenId) external payable;
 }
 
+interface IUniswapV2RouterSell {
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+
+    function swapExactTokensForETH(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
+interface ISwapRouterV3Sell {
+    struct ExactInputParams {
+        bytes path;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+    }
+
+    function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut);
+}
+
+interface ISwapRouter02Sell {
+    struct ExactInputParams {
+        bytes path;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+    }
+
+    function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut);
+}
+
 interface IWETH {
     /// @notice Wrap native ETH into WETH.
     function deposit() external payable;
@@ -511,6 +552,66 @@ contract UnifiedHardenedExecutor is
         INonfungiblePositionManager(positionManager).burn(tokenId);
         lastPositionTokenId = 0;
         lastPositionManager = address(0);
+    }
+
+    /// @notice Sells the executor's full balance of `path[0]` through a V2 router.
+    /// @dev Close legs use the live balance because the amount left after the victim swap is not known at plan time.
+    function swapAllV2(address router, address[] calldata path, uint256 amountOutMin, bool unwrapNative)
+        external
+        onlySelfOrOwner
+    {
+        if (path.length < 2) revert InvalidAsset();
+        address tokenIn = path[0];
+        uint256 amountIn = IERC20(tokenIn).balanceOf(address(this));
+        if (amountIn == 0) return;
+        this.safeApprove(tokenIn, router, amountIn);
+        if (unwrapNative) {
+            IUniswapV2RouterSell(router).swapExactTokensForETH(
+                amountIn, amountOutMin, path, address(this), block.timestamp + 180
+            );
+        } else {
+            IUniswapV2RouterSell(router).swapExactTokensForTokens(
+                amountIn, amountOutMin, path, address(this), block.timestamp + 180
+            );
+        }
+        this.safeApprove(tokenIn, router, 0);
+    }
+
+    /// @notice Sells the executor's full balance of the first V3 path token.
+    /// @dev `router02` selects SwapRouter02 `exactInput`, which has no deadline field.
+    function swapAllV3(address router, bytes calldata path, uint256 amountOutMinimum, bool router02)
+        external
+        onlySelfOrOwner
+    {
+        if (path.length < 43) revert InvalidAsset();
+        address tokenIn;
+        assembly {
+            tokenIn := shr(96, calldataload(path.offset))
+        }
+        uint256 amountIn = IERC20(tokenIn).balanceOf(address(this));
+        if (amountIn == 0) return;
+        this.safeApprove(tokenIn, router, amountIn);
+        if (router02) {
+            ISwapRouter02Sell(router).exactInput(
+                ISwapRouter02Sell.ExactInputParams({
+                    path: path,
+                    recipient: address(this),
+                    amountIn: amountIn,
+                    amountOutMinimum: amountOutMinimum
+                })
+            );
+        } else {
+            ISwapRouterV3Sell(router).exactInput(
+                ISwapRouterV3Sell.ExactInputParams({
+                    path: path,
+                    recipient: address(this),
+                    deadline: block.timestamp + 180,
+                    amountIn: amountIn,
+                    amountOutMinimum: amountOutMinimum
+                })
+            );
+        }
+        this.safeApprove(tokenIn, router, 0);
     }
 
     /// @notice Starts a Balancer flash loan session.
