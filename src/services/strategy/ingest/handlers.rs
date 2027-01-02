@@ -1200,16 +1200,13 @@ impl StrategyExecutor {
         if observed.router_kind != RouterKind::V3Like || observed.path.len() < 2 {
             return Ok(None);
         }
-        let swap_val = observed.amount_in;
-        if swap_val < U256::from(1_000_000_000_000_000_000u64) {
-            return Ok(None);
-        }
 
         tracing::debug!(
             target: "strategy",
             router = %format!("{:#x}", observed.router),
-            amount_in = %swap_val,
-            "Evaluating JIT concentrated liquidity opportunity"
+            amount_in = %observed.amount_in,
+            reason = StrategyExecutor::jit_liquidity_missing_executor_capability(),
+            "Skipping JIT concentrated liquidity"
         );
 
         Ok(None)
@@ -2153,7 +2150,6 @@ impl StrategyExecutor {
         };
 
         if observed_swap.router_kind == RouterKind::V3Like
-            && observed_swap.amount_in >= U256::from(1_000_000_000_000_000_000u64)
             && let Some(submitted) = self.try_jit_liquidity(&observed_swap, received_at).await?
         {
             return Ok(Some(submitted));
@@ -4831,10 +4827,14 @@ mod tests {
             submitted.is_none(),
             "JIT handler is a stub and must not submit"
         );
+        assert!(
+            StrategyExecutor::jit_liquidity_missing_executor_capability()
+                .contains("executeBundle settles WETH+ETH in the same call")
+        );
     }
 
     #[tokio::test]
-    async fn jit_liquidity_stub_skips_small_or_non_v3_swaps() {
+    async fn jit_liquidity_skips_non_v3_and_still_returns_none_for_small_v3() {
         let executor = dummy_executor_for_tests().await;
         let small_v3 = sample_swap(
             RouterKind::V3Like,

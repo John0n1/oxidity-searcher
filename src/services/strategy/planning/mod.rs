@@ -137,6 +137,48 @@ impl StrategyExecutor {
         }
     }
 
+    /// The V3 mempool caller passes a native capital ceiling. When the cycle settles
+    /// in WETH, that ceiling is already the borrow notional and must not be quoted
+    /// as if it were an arbitrary ERC-20 input amount.
+    pub(crate) fn cross_venue_uses_native_capital_ceiling(
+        borrow_asset: Address,
+        wrapped_native: Address,
+    ) -> bool {
+        borrow_asset == wrapped_native
+    }
+
+    /// Size a WETH-settled cross-venue notional to the caller's capital ceiling.
+    /// Own-capital trades also reserve gas and apply the wallet size cap.
+    pub(crate) fn cross_venue_weth_notional(
+        capital_ceiling: U256,
+        gas_limit_hint: u64,
+        max_fee_per_gas: u128,
+        own_capital: bool,
+    ) -> Option<U256> {
+        if capital_ceiling.is_zero() {
+            return None;
+        }
+        if !own_capital {
+            return Some(capital_ceiling);
+        }
+        let gas_reserve =
+            U256::from(gas_limit_hint.max(210_000)).saturating_mul(U256::from(max_fee_per_gas));
+        let sized = Self::own_capital_size_cap(capital_ceiling, gas_reserve, true);
+        if sized.is_zero() {
+            None
+        } else {
+            Some(sized.min(capital_ceiling))
+        }
+    }
+
+    pub(crate) fn cross_venue_quote_is_executable(expected_out: U256) -> bool {
+        !expected_out.is_zero()
+    }
+
+    pub(crate) fn jit_liquidity_missing_executor_capability() -> &'static str {
+        "JIT needs an executor entry that can hold a V3 position across the observed swap; executeBundle settles WETH+ETH in the same call and the contract has no mint or burn entry"
+    }
+
     fn flashloan_value_scale_bps(&self) -> u64 {
         self.runtime.flashloan_value_scale_bps
     }
@@ -1322,10 +1364,31 @@ impl StrategyExecutor {
         // backrun path.
         let borrow_asset = Self::cross_venue_borrow_asset(token_in, token_out, self.wrapped_native);
         let borrow_input = borrow_asset == token_in;
-        if !borrow_input {
-            // `value` arrived in token_in units, while this orientation borrows token_out (WETH).
-            // Convert the intended input notional through the current V3 quote before sizing the
-            // loan; never reinterpret arbitrary ERC-20 base units as wei.
+        if !use_flashloan && self.executor.is_none() {
+            return Err(AppError::Strategy(
+                "Own-capital V3/V2 cross-venue backrun requires a configured executor".into(),
+            ));
+        }
+        if !use_flashloan && borrow_asset != self.wrapped_native {
+            return Err(AppError::Strategy(
+                "Owned-capital token-denominated cross-venue backrun requires inventory".into(),
+            ));
+        }
+        if Self::cross_venue_uses_native_capital_ceiling(borrow_asset, self.wrapped_native) {
+            value = Self::cross_venue_weth_notional(
+                value,
+                gas_limit_hint,
+                gas_fees.max_fee_per_gas,
+                !use_flashloan,
+            )
+            .ok_or_else(|| {
+                AppError::Strategy(
+                    "No spendable capital remains for V3/V2 cross-venue after reserving gas".into(),
+                )
+            })?;
+        } else if !borrow_input {
+            // Token/token cycles borrow the observed input. A WETH-output observation is handled
+            // above as a native capital ceiling, so this conversion is only for a non-WETH borrow.
             let forward_path = observed
                 .v3_path
                 .clone()
@@ -1456,6 +1519,29 @@ impl StrategyExecutor {
             )
         };
 
+        if !Self::cross_venue_quote_is_executable(expected_out) {
+            return Err(AppError::Strategy(
+                "Cross-venue quoted output is zero".into(),
+            ));
+        }
+        if !use_flashloan {
+            let gas_cost = U256::from(gas_limit_hint.max(210_000))
+                .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
+            if expected_out <= value {
+                tracing::debug!(
+                    target: "strategy",
+                    principal = %value,
+                    expected_out = %expected_out,
+                    gas_cost = %gas_cost,
+                    "Same-state V3/V2 quote does not yet clear principal; simulation after the observed swap remains the cost gate"
+                );
+            } else if !StrategyExecutor::quoted_edge_clears_cost(expected_out, value, gas_cost) {
+                return Err(AppError::Strategy(
+                    "Quoted V3/V2 cross-venue edge cannot clear execution cost".into(),
+                ));
+            }
+        }
+
         let route_plan = RoutePlan::try_new(vec![
             RouteLeg {
                 venue: if forward_router == v3_router {
@@ -1546,17 +1632,6 @@ impl StrategyExecutor {
                 capital_value: U256::ZERO,
                 leading_requests: Vec::new(),
             });
-        }
-
-        if self.executor.is_none() {
-            return Err(AppError::Strategy(
-                "Own-capital V3/V2 cross-venue backrun requires a configured executor".into(),
-            ));
-        }
-        if borrow_asset != self.wrapped_native {
-            return Err(AppError::Strategy(
-                "Owned-capital token-denominated cross-venue backrun requires inventory".into(),
-            ));
         }
 
         // Convert the native capital sent with executeBundle into WETH before token-funded swaps.
@@ -3973,6 +4048,143 @@ mod tests {
             StrategyExecutor::cross_venue_borrow_asset(token_a, token_b, weth),
             token_a
         );
+    }
+
+    #[test]
+    fn weth_settled_cross_venue_keeps_native_capital_ceiling() {
+        let weth = Address::from([0x11; 20]);
+        let token = Address::from([0x22; 20]);
+        assert!(StrategyExecutor::cross_venue_uses_native_capital_ceiling(
+            weth, weth
+        ));
+        assert!(!StrategyExecutor::cross_venue_uses_native_capital_ceiling(
+            token, weth
+        ));
+    }
+
+    #[test]
+    fn own_capital_cross_venue_sizes_to_spendable_capital() {
+        let ceiling = U256::from(10_000_000_000_000_000u64);
+        let sized =
+            StrategyExecutor::cross_venue_weth_notional(ceiling, 210_000, 1_000_000_000, true)
+                .expect("spendable");
+        let gas_reserve = U256::from(210_000u64).saturating_mul(U256::from(1_000_000_000u64));
+        assert!(sized < ceiling);
+        assert_eq!(
+            sized,
+            StrategyExecutor::own_capital_size_cap(ceiling, gas_reserve, true)
+        );
+        assert_eq!(
+            StrategyExecutor::cross_venue_weth_notional(ceiling, 210_000, 1_000_000_000, false),
+            Some(ceiling)
+        );
+        assert_eq!(
+            StrategyExecutor::cross_venue_weth_notional(gas_reserve, 210_000, 1_000_000_000, true),
+            None
+        );
+        assert!(!StrategyExecutor::cross_venue_quote_is_executable(
+            U256::ZERO
+        ));
+        assert!(StrategyExecutor::cross_venue_quote_is_executable(
+            U256::from(1u64)
+        ));
+    }
+
+    fn test_gas_fees() -> GasFees {
+        GasFees {
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1,
+            next_base_fee_per_gas: 1,
+            base_fee_per_gas: 1,
+            p50_priority_fee_per_gas: None,
+            p90_priority_fee_per_gas: None,
+            gas_used_ratio: None,
+            suggested_max_fee_per_gas: None,
+        }
+    }
+
+    fn v3_observed(token_in: Address, token_out: Address) -> ObservedSwap {
+        ObservedSwap {
+            router: Address::repeat_byte(0x44),
+            path: vec![token_in, token_out],
+            v3_fees: vec![3000],
+            v3_path: None,
+            v4_path: Vec::new(),
+            amount_in: U256::from(1_000_000u64),
+            min_out: U256::from(1u64),
+            recipient: Address::ZERO,
+            router_kind: RouterKind::V3Like,
+        }
+    }
+
+    #[tokio::test]
+    async fn own_capital_cross_venue_requires_configured_executor() {
+        let exec = dummy_executor_for_tests().await;
+        assert!(exec.executor.is_none());
+        let observed = v3_observed(exec.wrapped_native, Address::repeat_byte(0x33));
+        match exec
+            .build_v3_v2_cross_venue_backrun(
+                &observed,
+                &test_gas_fees(),
+                U256::from(10_000_000_000_000_000u64),
+                210_000,
+                false,
+                0,
+            )
+            .await
+        {
+            Ok(_) => panic!("own-capital cross-venue needs executor"),
+            Err(err) => assert!(
+                err.to_string().contains("requires a configured executor"),
+                "{err}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn own_capital_token_cross_venue_requires_inventory() {
+        let mut exec = dummy_executor_for_tests().await;
+        exec.executor = Some(Address::repeat_byte(0x55));
+        let observed = v3_observed(Address::repeat_byte(0x22), Address::repeat_byte(0x33));
+        match exec
+            .build_v3_v2_cross_venue_backrun(
+                &observed,
+                &test_gas_fees(),
+                U256::from(10_000_000_000_000_000u64),
+                210_000,
+                false,
+                0,
+            )
+            .await
+        {
+            Ok(_) => panic!("token cycle needs inventory"),
+            Err(err) => assert!(err.to_string().contains("requires inventory"), "{err}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn own_capital_cross_venue_skips_when_gas_consumes_capital() {
+        let mut exec = dummy_executor_for_tests().await;
+        exec.executor = Some(Address::repeat_byte(0x55));
+        let observed = v3_observed(exec.wrapped_native, Address::repeat_byte(0x33));
+        let gas_only = U256::from(210_000u64).saturating_mul(U256::from(1_000_000_000u64));
+        match exec
+            .build_v3_v2_cross_venue_backrun(
+                &observed,
+                &test_gas_fees(),
+                gas_only,
+                210_000,
+                false,
+                0,
+            )
+            .await
+        {
+            Ok(_) => panic!("no spendable capital"),
+            Err(err) => assert!(
+                err.to_string().contains("No spendable capital remains"),
+                "{err}"
+            ),
+        }
     }
     use crate::services::strategy::strategy::dummy_executor_for_tests;
 
