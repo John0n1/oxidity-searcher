@@ -47,11 +47,14 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::broadcast;
 use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 
 const INGEST_QUEUE_BOUND: usize = 2048;
+const MAINNET_SLOT_SECS: u64 = 12;
+
 #[derive(Default, Debug, Clone)]
 struct SyncLagState {
     is_lagging: bool,
@@ -63,6 +66,66 @@ struct SyncLagState {
     protocol_lag: Option<u64>,
     public_tip_lag: Option<u64>,
     reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct LocalTipWatch {
+    last_tip: Option<u64>,
+    last_advanced_at: Instant,
+}
+
+impl LocalTipWatch {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_tip: None,
+            last_advanced_at: now,
+        }
+    }
+
+    fn observe(&mut self, tip: Option<u64>, now: Instant) -> (Option<u64>, u64) {
+        let previous = self.last_tip;
+        if let Some(tip) = tip
+            && self.last_tip != Some(tip)
+        {
+            self.last_tip = Some(tip);
+            self.last_advanced_at = now;
+        }
+        let stalled_secs = now
+            .saturating_duration_since(self.last_advanced_at)
+            .as_secs();
+        (previous, stalled_secs)
+    }
+}
+
+fn local_tip_stall_threshold_secs(max_lag_blocks: u64) -> u64 {
+    max_lag_blocks
+        .max(1)
+        .saturating_mul(MAINNET_SLOT_SECS)
+        .max(MAINNET_SLOT_SECS.saturating_mul(3))
+}
+
+/// Freshness is the local node's own sync flag, protocol lag, and tip progress.
+/// A public RPC sitting a few blocks ahead does not make a synced local node stale.
+fn decide_provider_freshness(
+    eth_syncing: bool,
+    protocol_lag: Option<u64>,
+    max_lag_blocks: u64,
+    local_tip: Option<u64>,
+    previous_local_tip: Option<u64>,
+    stalled_secs: u64,
+    stall_threshold_secs: u64,
+) -> bool {
+    if eth_syncing {
+        return true;
+    }
+    if protocol_lag.is_some_and(|lag| lag > max_lag_blocks) {
+        return true;
+    }
+    matches!(
+        (previous_local_tip, local_tip),
+        (Some(previous), Some(current))
+            if current <= previous && stalled_secs >= stall_threshold_secs
+    )
 }
 
 pub struct EngineConfig {
@@ -412,6 +475,8 @@ impl Engine {
         max_lag_blocks: u64,
         public_tip_rpc: Option<&str>,
         public_tip_lag_blocks: u64,
+        previous_local_tip: Option<u64>,
+        stalled_secs: u64,
     ) -> SyncLagState {
         let mut state = SyncLagState::default();
         let syncing: Result<Value, _> = provider
@@ -472,12 +537,15 @@ impl Engine {
                         {
                             let lag = public_tip.saturating_sub(local_tip);
                             state.public_tip_lag = Some(lag);
-                            if lag > public_tip_lag_blocks {
-                                state.reasons.push(format!(
-                                    "public_tip_ahead_by={} (public={} local={} threshold={})",
-                                    lag, public_tip, local_tip, public_tip_lag_blocks
-                                ));
-                            }
+                            tracing::debug!(
+                                target: "price_feed",
+                                chain_id,
+                                public_tip,
+                                local_tip,
+                                public_tip_ahead_by = lag,
+                                public_tip_lag_blocks,
+                                "Public tip is ahead of the local tip; freshness uses local sync and tip progress"
+                            );
                         }
                     }
                     Err(e) => {
@@ -502,15 +570,25 @@ impl Engine {
             }
         }
 
-        state.is_lagging = state.eth_syncing
-            || state
-                .protocol_lag
-                .map(|lag| lag > max_lag_blocks)
-                .unwrap_or(false)
-            || state
-                .public_tip_lag
-                .map(|lag| lag > public_tip_lag_blocks)
-                .unwrap_or(false);
+        let stall_threshold_secs = local_tip_stall_threshold_secs(max_lag_blocks);
+        if let (Some(previous), Some(current)) = (previous_local_tip, state.local_tip)
+            && current <= previous
+            && stalled_secs >= stall_threshold_secs
+        {
+            state.reasons.push(format!(
+                "local_tip_stalled_secs={} (tip={} previous={} threshold={})",
+                stalled_secs, current, previous, stall_threshold_secs
+            ));
+        }
+        state.is_lagging = decide_provider_freshness(
+            state.eth_syncing,
+            state.protocol_lag,
+            max_lag_blocks,
+            state.local_tip,
+            previous_local_tip,
+            stalled_secs,
+            stall_threshold_secs,
+        );
         state
     }
 
@@ -668,6 +746,8 @@ impl Engine {
             feed_audit_max_lag_blocks,
             feed_audit_public_rpc.as_deref(),
             feed_audit_public_tip_lag_blocks,
+            None,
+            0,
         )
         .await;
         if sync_state.is_lagging {
@@ -701,21 +781,32 @@ impl Engine {
             let strict = self.chainlink_feed_strict;
             let shutdown_monitor = shutdown.clone();
             let public_rpc_for_monitor = feed_audit_public_rpc.clone();
+            let initial_local_tip = sync_state.local_tip;
             tokio::spawn(async move {
                 let poll_interval = Duration::from_secs(self.feed_audit_recheck_secs);
+                let mut tip_watch = LocalTipWatch::new(Instant::now());
+                if let Some(tip) = initial_local_tip {
+                    let _ = tip_watch.observe(Some(tip), Instant::now());
+                }
                 loop {
                     tokio::select! {
                         () = shutdown_monitor.cancelled() => break,
                         () = sleep(poll_interval) => {}
                     }
+                    let stalled_secs = Instant::now()
+                        .saturating_duration_since(tip_watch.last_advanced_at)
+                        .as_secs();
                     let state = Self::check_sync_lag_state(
                         &provider,
                         chain_id,
                         feed_audit_max_lag_blocks,
                         public_rpc_for_monitor.as_deref(),
                         feed_audit_public_tip_lag_blocks,
+                        tip_watch.last_tip,
+                        stalled_secs,
                     )
                     .await;
+                    let _ = tip_watch.observe(state.local_tip, Instant::now());
                     if state.is_lagging {
                         continue;
                     }
@@ -756,21 +847,32 @@ impl Engine {
             let public_rpc_for_monitor = feed_audit_public_rpc.clone();
             let dry_run = self.dry_run;
             let recheck_secs = self.feed_audit_recheck_secs;
+            let initial_local_tip = sync_state.local_tip;
             tokio::spawn(async move {
                 let poll_interval = Duration::from_secs(recheck_secs);
+                let mut tip_watch = LocalTipWatch::new(Instant::now());
+                if let Some(tip) = initial_local_tip {
+                    let _ = tip_watch.observe(Some(tip), Instant::now());
+                }
                 loop {
                     tokio::select! {
                         () = shutdown_monitor.cancelled() => break,
                         () = sleep(poll_interval) => {}
                     }
+                    let stalled_secs = Instant::now()
+                        .saturating_duration_since(tip_watch.last_advanced_at)
+                        .as_secs();
                     let state = Self::check_sync_lag_state(
                         &provider,
                         chain_id,
                         feed_audit_max_lag_blocks,
                         public_rpc_for_monitor.as_deref(),
                         feed_audit_public_tip_lag_blocks,
+                        tip_watch.last_tip,
+                        stalled_secs,
                     )
                     .await;
+                    let _ = tip_watch.observe(state.local_tip, Instant::now());
                     if state.is_lagging {
                         tracing::error!(
                             target: "rpc",
@@ -1194,6 +1296,87 @@ mod tests {
 
         let engine = Engine::new(config);
         assert_eq!(engine.worker_limit, 1);
+    }
+
+    #[test]
+    fn synced_local_node_is_fresh_when_public_tip_is_ahead_and_local_tip_advances() {
+        let stall_threshold = local_tip_stall_threshold_secs(20);
+        assert!(
+            !decide_provider_freshness(
+                false,
+                None,
+                20,
+                Some(26_765_634),
+                Some(26_765_633),
+                8,
+                stall_threshold
+            ),
+            "a synced local node whose tip is advancing must stay fresh even if a public RPC is ahead"
+        );
+        assert!(!decide_provider_freshness(
+            false,
+            None,
+            20,
+            Some(100),
+            None,
+            0,
+            stall_threshold
+        ));
+    }
+
+    #[test]
+    fn local_sync_flag_and_protocol_lag_still_mark_stale() {
+        let stall_threshold = local_tip_stall_threshold_secs(20);
+        assert!(decide_provider_freshness(
+            true,
+            None,
+            20,
+            Some(100),
+            Some(99),
+            4,
+            stall_threshold
+        ));
+        assert!(decide_provider_freshness(
+            false,
+            Some(21),
+            20,
+            Some(100),
+            Some(99),
+            4,
+            stall_threshold
+        ));
+        assert!(!decide_provider_freshness(
+            false,
+            Some(20),
+            20,
+            Some(100),
+            Some(99),
+            4,
+            stall_threshold
+        ));
+    }
+
+    #[test]
+    fn stalled_local_tip_is_detectable_without_a_public_tip() {
+        let stall_threshold = local_tip_stall_threshold_secs(20);
+        assert!(!decide_provider_freshness(
+            false,
+            None,
+            20,
+            Some(26_765_634),
+            Some(26_765_634),
+            stall_threshold.saturating_sub(1),
+            stall_threshold
+        ));
+        assert!(decide_provider_freshness(
+            false,
+            None,
+            20,
+            Some(26_765_634),
+            Some(26_765_634),
+            stall_threshold,
+            stall_threshold
+        ));
     }
 }
 
