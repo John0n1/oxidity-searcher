@@ -17,12 +17,15 @@ Implemented path:
 7. Simulate with `eth_simulateV1`, `debug_traceCall`, or `eth_call`.
 8. In shadow or dry-run mode, record estimates and skip broadcast. Live submission is a separate operator choice.
 
-Stubbed handlers:
+Strategy paths on this branch:
 
-- **JIT liquidity** (`try_jit_liquidity`): checks that a swap looks like Uniswap V3 and is at least 1 ETH, logs, and returns no submission.
-- **Bot trapping** (`try_bot_trapping_bait_arb`): may inspect an unguarded swap and build components, then always returns no submission.
+- **JIT liquidity** (`try_jit_liquidity`): sizes to spendable capital, opens a V3 position with `executeOpenBundle`, simulates the observed swap and close, and in shadow mode records the result without broadcasting.
+- **Bot trapping** (`try_bot_trapping_bait_arb`): detects unguarded swaps, sizes the trap to spendable capital, simulates bait or sandwich settlement, and in shadow mode does not broadcast.
+- **Sandwich / front-run**: sizes to spendable capital after gas, skips a V2 size whose victim-impact edge cannot clear cost, and can front-run V2, V3, and V4 observations. MEV-Share hints stay backrun-only because the victim transaction is not available to order ahead of.
 
-Ordering / front-run construction exists in code and is gated by `sandwich_attacks_enabled` (runtime default `true` if unset). This revival does not add or enable new trading strategies. The example config sets the flag to `false` for first boot.
+The live deployed executor does not have `executeOpenBundle` until the source contract is redeployed. `scripts/prepare_executor_deployment.sh` builds and checks artifacts and does not broadcast.
+
+Ordering / front-run construction is gated by `sandwich_attacks_enabled` (runtime default `true` if unset). The example config sets the flag to `false` for first boot.
 
 Honeypot screening is implemented as sell-path probes and a toxic-token cache. That is a safety filter, not a profit engine.
 

@@ -163,8 +163,8 @@
           "WRAPPED_NATIVE": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
           "XY_DISPATCHER": "0x7268BCF71aFE37818cB2dEb609F62dB164131090",
           "XY_XSYNC_AGGREGATOR": "0xCF446713DDf0E83F7527A260047f8Ae89eFaE3e5",
-        "ZEROX_EXCHANGE_PROXY": "0xdef1c0ded9bec7f1a1670819833240f027b25eff",
-        "ZEROX_ALLOWANCE_HOLDER": "0x0000000000001fF3684f28c67538d4D072C22734",
+          "ZEROX_EXCHANGE_PROXY": "0xdef1c0ded9bec7f1a1670819833240f027b25eff",
+          "ZEROX_ALLOWANCE_HOLDER": "0x0000000000001fF3684f28c67538d4D072C22734",
           "PARASWAP_AUGUSTUS_V6_2": "0x6a000f20005980200259b80c5102003040001068",
           "SUSHISWAP_V2_FACTORY": "0xC0AEe478e3658e2610c5F7A4A2E1777ce9e4f2Ac",
           "UNISWAP_V4_POOL_MANAGER": "0x000000000004444c5dc75cB358380D2e3dE08A90",
@@ -10640,8 +10640,8 @@
       "logo": "/icons/tokens/cronos-usc-c815f0b88e/logo.png"
     },
     {
-      "symbol": "USD₮0",
-      "name": "Stargate USD₮0 (Bridged)",
+      "symbol": "USD\u20ae0",
+      "name": "Stargate USD\u20ae0 (Bridged)",
       "decimals": 6,
       "tags": [
         "MetaMask"
@@ -10652,7 +10652,7 @@
       "logo": "/icons/tokens/soneium-usd-0-b079d99f54/logo.png"
     },
     {
-      "symbol": "USD₮0",
+      "symbol": "USD\u20ae0",
       "name": "Tether USD Coin",
       "decimals": 6,
       "tags": [
@@ -11403,7 +11403,7 @@
       "logo": "/icons/tokens/fraxtal-usdt-342736c392/logo.png"
     },
     {
-      "symbol": "USD₮0",
+      "symbol": "USD\u20ae0",
       "name": "USDT0",
       "decimals": 6,
       "tags": [
@@ -19067,6 +19067,19 @@
     },
     {
       "type": "function",
+      "name": "captureMintedPosition",
+      "inputs": [
+        {
+          "name": "positionManager",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
+      "type": "function",
       "name": "executeAaveFlashLoanSimple",
       "inputs": [
         {
@@ -19217,6 +19230,29 @@
     },
     {
       "type": "function",
+      "name": "executeOpenBundle",
+      "inputs": [
+        {
+          "name": "targets",
+          "type": "address[]",
+          "internalType": "address[]"
+        },
+        {
+          "name": "payloads",
+          "type": "bytes[]",
+          "internalType": "bytes[]"
+        },
+        {
+          "name": "values",
+          "type": "uint256[]",
+          "internalType": "uint256[]"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "payable"
+    },
+    {
+      "type": "function",
       "name": "executeOperation",
       "inputs": [
         {
@@ -19340,6 +19376,66 @@
     },
     {
       "type": "function",
+      "name": "lastPositionManager",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "lastPositionTokenId",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "onERC721Received",
+      "inputs": [
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "",
+          "type": "address",
+          "internalType": "address"
+        },
+        {
+          "name": "",
+          "type": "uint256",
+          "internalType": "uint256"
+        },
+        {
+          "name": "",
+          "type": "bytes",
+          "internalType": "bytes"
+        }
+      ],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bytes4",
+          "internalType": "bytes4"
+        }
+      ],
+      "stateMutability": "pure"
+    },
+    {
+      "type": "function",
       "name": "onFlashLoan",
       "inputs": [
         {
@@ -19412,6 +19508,19 @@
           "name": "",
           "type": "address",
           "internalType": "address"
+        }
+      ],
+      "stateMutability": "view"
+    },
+    {
+      "type": "function",
+      "name": "positionOpen",
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "",
+          "type": "bool",
+          "internalType": "bool"
         }
       ],
       "stateMutability": "view"
@@ -19654,6 +19763,19 @@
       "stateMutability": "nonpayable"
     },
     {
+      "type": "function",
+      "name": "unwindRecordedPosition",
+      "inputs": [
+        {
+          "name": "deadline",
+          "type": "uint256",
+          "internalType": "uint256"
+        }
+      ],
+      "outputs": [],
+      "stateMutability": "nonpayable"
+    },
+    {
       "type": "event",
       "name": "AavePoolStateUpdated",
       "inputs": [
@@ -19795,6 +19917,12 @@
     },
     {
       "type": "event",
+      "name": "OpenBundleExecuted",
+      "inputs": [],
+      "anonymous": false
+    },
+    {
+      "type": "event",
       "name": "OwnershipTransferStarted",
       "inputs": [
         {
@@ -19837,6 +19965,19 @@
       "inputs": [
         {
           "name": "paused",
+          "type": "bool",
+          "indexed": false,
+          "internalType": "bool"
+        }
+      ],
+      "anonymous": false
+    },
+    {
+      "type": "event",
+      "name": "PositionOpenStateUpdated",
+      "inputs": [
+        {
+          "name": "open",
           "type": "bool",
           "indexed": false,
           "internalType": "bool"

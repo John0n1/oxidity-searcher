@@ -1195,31 +1195,220 @@ impl StrategyExecutor {
     pub(in crate::services::strategy) async fn try_jit_liquidity(
         &self,
         observed: &ObservedSwap,
-        _received_at: std::time::Instant,
+        victim: &Transaction,
+        received_at: std::time::Instant,
     ) -> Result<Option<String>, AppError> {
         if observed.router_kind != RouterKind::V3Like || observed.path.len() < 2 {
             return Ok(None);
         }
+        let Some(executor) = self.executor else {
+            tracing::debug!(
+                target: "strategy",
+                "Skipping JIT concentrated liquidity because no executor is configured"
+            );
+            return Ok(None);
+        };
+        if !self.executor_supports_open_bundle(executor).await {
+            tracing::debug!(
+                target: "strategy",
+                executor = %format!("{executor:#x}"),
+                reason = StrategyExecutor::jit_liquidity_missing_executor_capability(),
+                "Skipping JIT concentrated liquidity"
+            );
+            return Ok(None);
+        }
 
-        tracing::debug!(
-            target: "strategy",
-            router = %format!("{:#x}", observed.router),
-            amount_in = %observed.amount_in,
-            reason = StrategyExecutor::jit_liquidity_missing_executor_capability(),
-            "Skipping JIT concentrated liquidity"
-        );
+        let (gas_fees, wallet_balance) = match self.per_block_inputs().await {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                tracing::debug!(
+                    target: "strategy",
+                    error = %error,
+                    "Skipping JIT because capital inputs are unavailable"
+                );
+                return Ok(None);
+            }
+        };
+        let lease = match self.lease_nonces(2).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                tracing::debug!(
+                    target: "strategy",
+                    error = %error,
+                    "Skipping JIT because nonces are unavailable"
+                );
+                return Ok(None);
+            }
+        };
+        let plan = match self
+            .build_jit_plan(
+                observed,
+                wallet_balance,
+                &gas_fees,
+                victim.gas_limit(),
+                lease.base,
+            )
+            .await
+        {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                tracing::debug!(
+                    target: "strategy",
+                    error = %error,
+                    "Skipping JIT plan build"
+                );
+                return Ok(None);
+            }
+        };
 
-        Ok(None)
+        let victim_request = victim.clone().into_request();
+        let open_outcomes = match self
+            .simulator
+            .simulate_bundle_requests(
+                &[plan.open.clone(), victim_request.clone()],
+                Some(
+                    StateOverridesBuilder::default()
+                        .with_balance(self.signer.address(), wallet_balance)
+                        .with_nonce(self.signer.address(), lease.base)
+                        .build(),
+                ),
+            )
+            .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                tracing::debug!(
+                    target: "strategy",
+                    error = %error,
+                    "Skipping JIT because open simulation failed"
+                );
+                return Ok(None);
+            }
+        };
+        if open_outcomes.iter().any(|outcome| !outcome.success) {
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(None);
+        }
+
+        let other_balance = self
+            .jit_other_token_balance(plan.other_token, executor)
+            .await;
+        let close = match self
+            .finish_jit_close_request(
+                &plan,
+                &gas_fees,
+                lease.base.saturating_add(1),
+                other_balance,
+            )
+            .await
+        {
+            Ok(Some(close)) => close,
+            Ok(None) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        let close_outcomes = match self
+            .simulator
+            .simulate_bundle_requests(
+                &[plan.open.clone(), victim_request, close.clone()],
+                Some(
+                    StateOverridesBuilder::default()
+                        .with_balance(self.signer.address(), wallet_balance)
+                        .with_nonce(self.signer.address(), lease.base)
+                        .build(),
+                ),
+            )
+            .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(_) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+        };
+        if close_outcomes.len() != 3 || close_outcomes.iter().any(|outcome| !outcome.success) {
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(None);
+        }
+        let gas_used: u64 = close_outcomes.iter().map(|outcome| outcome.gas_used).sum();
+        let gas_cost = U256::from(gas_used).saturating_mul(U256::from(gas_fees.max_fee_per_gas));
+        if !crate::services::strategy::planning::jit::jit_fee_clears_cost(
+            plan.estimated_fee_wei,
+            gas_cost,
+        ) {
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(None);
+        }
+
+        let opportunity_id = format!("{:#x}", victim.tx_hash());
+        let estimate_id = format!("{}:jit:{opportunity_id}", self.chain_id);
+        if self.dry_run {
+            let shadow_hash = format!("shadow:{estimate_id}");
+            self.save_execution_attempt(
+                &shadow_hash,
+                &estimate_id,
+                "jit",
+                "shadow",
+                "shadow",
+                plan.open.nonce,
+            )
+            .await?;
+            tracing::info!(
+                target: "strategy_dry_run",
+                tx_hash = %opportunity_id,
+                capital = %plan.capital,
+                estimated_fee = %plan.estimated_fee_wei,
+                elapsed_ms = received_at.elapsed().as_millis() as u64,
+                "Dry-run only: simulated JIT open and close (not sent)"
+            );
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(Some(shadow_hash));
+        }
+
+        let plan_bundle = BundlePlan {
+            front_run: Some(plan.open.clone()),
+            approvals: Vec::new(),
+            follow_ups: Vec::new(),
+            main: close,
+            victims: vec![victim.inner.encoded_2718()],
+        };
+        let sent = match self
+            .merge_and_send_bundle(plan_bundle, Vec::new(), lease)
+            .await
+        {
+            Ok(Some(hashes)) => hashes,
+            Ok(None) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        Ok(Some(format!("{:#x}", sent.main)))
     }
 
     pub(in crate::services::strategy) fn is_unguarded_competitor_swap(
         &self,
         observed: &ObservedSwap,
     ) -> bool {
-        if observed.min_out <= U256::from(1u64) {
+        if observed.min_out.is_zero() || observed.min_out <= U256::from(1u64) {
             return true;
         }
-        if observed.path.len() >= 2
+        if observed.router_kind == RouterKind::V2Like
+            && observed.path.len() >= 2
             && self
                 .reserve_cache
                 .reserves_for_pair(observed.path[0], observed.path[1])
@@ -1227,6 +1416,7 @@ impl StrategyExecutor {
             && let Some(expected_out) = self
                 .reserve_cache
                 .quote_v2_path(&observed.path, observed.amount_in)
+            && !expected_out.is_zero()
             && observed.min_out
                 < expected_out.saturating_mul(U256::from(9000u64)) / U256::from(10000u64)
         {
@@ -1235,13 +1425,195 @@ impl StrategyExecutor {
         false
     }
 
+    async fn try_bait_open_bundle(
+        &self,
+        tx: &Transaction,
+        observed: &ObservedSwap,
+        received_at: std::time::Instant,
+    ) -> Result<Option<String>, AppError> {
+        let Some(executor) = self.executor else {
+            return Ok(None);
+        };
+        if !self.executor_supports_open_bundle(executor).await {
+            return Ok(None);
+        }
+        if observed.path.first().copied() != Some(self.wrapped_native) || observed.path.len() < 2 {
+            return Ok(None);
+        }
+        let (gas_fees, wallet_balance) = match self.per_block_inputs().await {
+            Ok(inputs) => inputs,
+            Err(_) => return Ok(None),
+        };
+        let spendable = StrategyExecutor::front_run_spendable_capital(
+            wallet_balance,
+            tx.gas_limit(),
+            gas_fees.max_fee_per_gas,
+        );
+        if spendable.is_zero() {
+            return Ok(None);
+        }
+        let bait_size = spendable / U256::from(4u64);
+        if bait_size.is_zero() {
+            return Ok(None);
+        }
+        let lease = match self.lease_nonces(2).await {
+            Ok(lease) => lease,
+            Err(_) => return Ok(None),
+        };
+        let Some(front) = self
+            .build_front_run_tx(
+                observed,
+                &gas_fees,
+                wallet_balance,
+                tx.gas_limit(),
+                lease.base,
+            )
+            .await
+            .ok()
+            .flatten()
+        else {
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(None);
+        };
+        let bait_open = if front.to == executor {
+            front.request.clone()
+        } else {
+            match self
+                .wrap_signer_swap_as_open_bundle(&front, executor, &gas_fees, lease.base)
+                .await
+            {
+                Ok(request) => request,
+                Err(_) => {
+                    self.release_unsubmitted_nonce_lease(&lease).await;
+                    return Ok(None);
+                }
+            }
+        };
+        let backrun = match self
+            .build_backrun_tx(
+                observed,
+                &gas_fees,
+                wallet_balance,
+                tx.gas_limit(),
+                Some(front.expected_tokens),
+                false,
+                lease.base.saturating_add(1),
+            )
+            .await
+        {
+            Ok(backrun) => backrun,
+            Err(_) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+        };
+        let bundle = vec![
+            bait_open.clone(),
+            tx.clone().into_request(),
+            backrun.request.clone(),
+        ];
+        let outcomes = match self
+            .simulator
+            .simulate_bundle_requests(
+                &bundle,
+                Some(
+                    StateOverridesBuilder::default()
+                        .with_balance(self.signer.address(), wallet_balance)
+                        .with_nonce(self.signer.address(), lease.base)
+                        .build(),
+                ),
+            )
+            .await
+        {
+            Ok(outcomes) => outcomes,
+            Err(_) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+        };
+        if outcomes.len() != 3 || outcomes.iter().any(|outcome| !outcome.success) {
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(None);
+        }
+        let _ = bait_size;
+        let opportunity_id = format!("{:#x}", tx.tx_hash());
+        let estimate_id = format!("{}:bait:{opportunity_id}", self.chain_id);
+        if self.dry_run {
+            let shadow_hash = format!("shadow:{estimate_id}");
+            self.save_execution_attempt(
+                &shadow_hash,
+                &estimate_id,
+                "bait",
+                "shadow",
+                "shadow",
+                bait_open.nonce,
+            )
+            .await?;
+            tracing::info!(
+                target: "strategy_dry_run",
+                tx_hash = %opportunity_id,
+                elapsed_ms = received_at.elapsed().as_millis() as u64,
+                "Dry-run only: simulated bait open bundle and trap close (not sent)"
+            );
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(Some(shadow_hash));
+        }
+        let plan = BundlePlan {
+            front_run: Some(bait_open),
+            approvals: Vec::new(),
+            follow_ups: Vec::new(),
+            main: backrun.request,
+            victims: vec![tx.inner.encoded_2718()],
+        };
+        let sent = match self.merge_and_send_bundle(plan, Vec::new(), lease).await {
+            Ok(Some(hashes)) => hashes,
+            Ok(None) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        Ok(Some(format!("{:#x}", sent.main)))
+    }
+
+    async fn wrap_signer_swap_as_open_bundle(
+        &self,
+        front: &FrontRunTx,
+        executor: Address,
+        gas_fees: &GasFees,
+        nonce: u64,
+    ) -> Result<TransactionRequest, AppError> {
+        let input = front.request.input.input().cloned().unwrap_or_default();
+        let open_call = UnifiedHardenedExecutor::executeOpenBundleCall {
+            targets: vec![front.to],
+            payloads: vec![input],
+            values: vec![front.value],
+        };
+        let (_raw, request, _) = self
+            .sign_swap_request(
+                executor,
+                front.request.gas.unwrap_or(450_000),
+                front.value,
+                gas_fees.max_fee_per_gas,
+                gas_fees.max_priority_fee_per_gas,
+                nonce,
+                open_call.abi_encode(),
+                alloy::eips::eip2930::AccessList::default(),
+            )
+            .await?;
+        Ok(request)
+    }
+
     pub(in crate::services::strategy) async fn try_bot_trapping_bait_arb(
         &self,
         tx: &Transaction,
         observed: &ObservedSwap,
-        _direction: SwapDirection,
-        _target_token: Address,
-        _received_at: std::time::Instant,
+        direction: SwapDirection,
+        target_token: Address,
+        received_at: std::time::Instant,
     ) -> Result<Option<String>, AppError> {
         if !bot_trapping_should_plan(self.sandwich_attacks_enabled) {
             return Ok(None);
@@ -1251,12 +1623,156 @@ impl StrategyExecutor {
             tx_hash = %format!("{:#x}", tx.tx_hash()),
             router = %format!("{:#x}", observed.router),
             min_out = %observed.min_out,
-            "Evaluating MEV Bot Trapping (Bait & Trap) opportunity on un-guarded swap"
+            "Evaluating unguarded competitor swap for a sized trap"
         );
 
-        // The trap path is still a stub. It must not persist a planned candidate
-        // that this handler will never simulate or submit.
-        Ok(None)
+        if let Some(submitted) = self.try_bait_open_bundle(tx, observed, received_at).await? {
+            return Ok(Some(submitted));
+        }
+
+        let parts = match self
+            .build_components(
+                observed,
+                direction,
+                target_token,
+                tx.gas_limit(),
+                tx.value(),
+                (None, None),
+                &format!("{:#x}", tx.tx_hash()),
+                "bot_trap",
+            )
+            .await
+        {
+            Ok(Some(parts)) => parts,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                tracing::debug!(
+                    target: "strategy",
+                    error = %error,
+                    "Trap planning skipped"
+                );
+                return Ok(None);
+            }
+        };
+
+        let mut front_run = parts.front_run;
+        let mut approvals = parts.approvals;
+        let mut backrun = parts.backrun;
+        let mut executor_request = parts.executor_request;
+        if executor_request.is_some() {
+            approvals.clear();
+        }
+        let needed_nonces = 1u64
+            + front_run.is_some() as u64
+            + approvals.len() as u64
+            + backrun.leading_requests.len() as u64;
+        let lease = match self.lease_nonces(needed_nonces).await {
+            Ok(lease) => lease,
+            Err(_) => return Ok(None),
+        };
+        let main_request = match Self::apply_nonce_plan_with_backrun(
+            &lease,
+            &mut front_run,
+            approvals.as_mut_slice(),
+            &mut backrun,
+            &mut executor_request,
+        ) {
+            Ok(request) => request,
+            Err(_) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+        };
+
+        let mut bundle_requests: Vec<TransactionRequest> = Vec::new();
+        for approval in &approvals {
+            bundle_requests.push(approval.request.clone());
+        }
+        if let Some(front) = &front_run {
+            bundle_requests.push(front.request.clone());
+        }
+        bundle_requests.push(tx.clone().into_request());
+        bundle_requests.extend(backrun.leading_requests.iter().cloned());
+        bundle_requests.push(main_request.clone());
+
+        let overrides = StateOverridesBuilder::default()
+            .with_balance(self.signer.address(), parts.sim_balance)
+            .with_nonce(self.signer.address(), lease.base);
+        let planned_hash = format!("{:#x}", backrun.hash);
+        let profit = match self
+            .simulate_and_score(
+                bundle_requests,
+                overrides,
+                &backrun,
+                parts.attack_value_eth,
+                parts.bribe_wei,
+                parts.wallet_balance,
+                tx.gas_limit(),
+                &parts.gas_fees,
+                observed.router,
+                &SimulationLedgerContext {
+                    opportunity_id: Some(&parts.opportunity_id),
+                    candidate_id: parts.candidate_id.as_deref(),
+                    strategy: "bot_trap",
+                    source: "bot_trap",
+                    planned_tx_hash: Some(&planned_hash),
+                },
+            )
+            .await
+        {
+            Ok(Some(profit)) => profit,
+            Ok(None) | Err(_) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+        };
+
+        let opportunity_id = format!("{:#x}", tx.tx_hash());
+        let estimate_id = format!("{}:bot_trap:{opportunity_id}", self.chain_id);
+        if self.dry_run {
+            let shadow_hash = format!("shadow:{estimate_id}");
+            self.save_execution_attempt(
+                &shadow_hash,
+                &estimate_id,
+                "bot_trap",
+                "shadow",
+                "shadow",
+                main_request.nonce,
+            )
+            .await?;
+            tracing::info!(
+                target: "strategy_dry_run",
+                tx_hash = %opportunity_id,
+                net_profit_eth = profit.net_profit_eth_f64,
+                elapsed_ms = received_at.elapsed().as_millis() as u64,
+                "Dry-run only: simulated unguarded-swap trap (not sent)"
+            );
+            self.release_unsubmitted_nonce_lease(&lease).await;
+            return Ok(Some(shadow_hash));
+        }
+
+        let plan = BundlePlan {
+            front_run: front_run.as_ref().map(|front| front.request.clone()),
+            approvals: approvals
+                .iter()
+                .map(|approval| approval.request.clone())
+                .collect(),
+            follow_ups: backrun.leading_requests.clone(),
+            main: main_request,
+            victims: vec![tx.inner.encoded_2718()],
+        };
+        let sent = match self.merge_and_send_bundle(plan, Vec::new(), lease).await {
+            Ok(Some(hashes)) => hashes,
+            Ok(None) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Ok(None);
+            }
+            Err(error) => {
+                self.release_unsubmitted_nonce_lease(&lease).await;
+                return Err(error);
+            }
+        };
+        Ok(Some(format!("{:#x}", sent.main)))
     }
 
     fn simulation_failure_is_router_attributable(
@@ -2150,7 +2666,9 @@ impl StrategyExecutor {
         };
 
         if observed_swap.router_kind == RouterKind::V3Like
-            && let Some(submitted) = self.try_jit_liquidity(&observed_swap, received_at).await?
+            && let Some(submitted) = self
+                .try_jit_liquidity(&observed_swap, tx, received_at)
+                .await?
         {
             return Ok(Some(submitted));
         }
@@ -2503,13 +3021,13 @@ impl StrategyExecutor {
         if parts.front_run.is_some() {
             self.log_skip(
                 SkipReason::UnsupportedRouter,
-                "MEV-Share path requires single backrun tx (no frontrun)",
+                StrategyExecutor::mev_share_front_run_unavailable_reason(),
             );
             self.reject_candidate_with_reason(
                 parts.candidate_id.as_deref(),
                 None,
                 "rejected",
-                "MEV-Share path requires single backrun tx (no frontrun)",
+                StrategyExecutor::mev_share_front_run_unavailable_reason(),
                 None,
             )
             .await?;
@@ -2946,6 +3464,8 @@ impl StrategyExecutor {
             return Ok(None);
         }
         let allow_front_run = self.sandwich_attacks_enabled
+            && source != "mev_share"
+            && StrategyExecutor::front_run_supported_for_observation(observed_swap.router_kind)
             && (direction == SwapDirection::BuyWithEth || !has_wrapped);
         let min_bundle_gas = self.adaptive_min_bundle_gas_estimate(
             observed_swap,
@@ -3045,11 +3565,9 @@ impl StrategyExecutor {
         let planned_plan_type = best_plan.plan_type;
         let planned_funding_asset = best_plan.funding_asset;
         let planned_trade_size = best_plan.size_wei.max(U256::from(1u64));
-        // V3 opportunities are handled as cross-venue backruns. Building a same-venue
-        // sandwich first would consume the token override and bypass the V3/V2 route.
-        let allow_front_run = allow_front_run
-            && planned_plan_type == PlanType::OwnCapital
-            && observed_swap.router_kind != RouterKind::V3Like;
+        // V3 front-run uses the existing V3 router swap. If that leg cannot be built,
+        // the candidate stays a V3/V2 cross-venue backrun.
+        let allow_front_run = allow_front_run && planned_plan_type == PlanType::OwnCapital;
 
         let mut attack_value_eth = U256::ZERO;
         let mut front_run: Option<FrontRunTx> = None;
@@ -3075,6 +3593,13 @@ impl StrategyExecutor {
                     front_run = None;
                 }
             }
+        }
+        if source == "mev_share" {
+            tracing::debug!(
+                target: "strategy",
+                reason = StrategyExecutor::mev_share_front_run_unavailable_reason(),
+                "MEV-Share stays backrun-only"
+            );
         }
 
         let mut approvals: Vec<ApproveTx> = Vec::new();
@@ -4809,28 +5334,54 @@ mod tests {
         }
     }
 
+    fn fixture_tx() -> Transaction {
+        serde_json::from_value(serde_json::json!({
+            "hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "nonce": "0x1",
+            "blockHash": null,
+            "blockNumber": null,
+            "transactionIndex": null,
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "0x0",
+            "gas": "0x5208",
+            "gasPrice": "0x1",
+            "input": "0x38ed1739",
+            "v": "0x1b",
+            "r": "0x1",
+            "s": "0x1",
+            "type": "0x0"
+        }))
+        .expect("fixture tx")
+    }
+
     #[tokio::test]
-    async fn jit_liquidity_stub_returns_none_for_large_v3_swap() {
+    async fn jit_liquidity_returns_none_without_executor_and_does_not_submit() {
         let executor = dummy_executor_for_tests().await;
         let observed = sample_swap(
             RouterKind::V3Like,
             U256::from(10_000_000_000_000_000_000u64),
             U256::from(1u64),
         );
+        let tx = fixture_tx();
 
         let submitted = executor
-            .try_jit_liquidity(&observed, std::time::Instant::now())
+            .try_jit_liquidity(&observed, &tx, std::time::Instant::now())
             .await
-            .expect("jit stub should not error");
+            .expect("jit should not error");
 
         assert!(
             submitted.is_none(),
-            "JIT handler is a stub and must not submit"
+            "JIT must not submit when no executor is configured"
         );
         assert!(
             StrategyExecutor::jit_liquidity_missing_executor_capability()
-                .contains("executeBundle settles WETH+ETH in the same call")
+                .contains("until the source contract is redeployed")
         );
+        assert!(
+            StrategyExecutor::jit_live_executor_missing_open_entry().contains("executeOpenBundle")
+        );
+        assert!(executor.dry_run);
     }
 
     #[tokio::test]
@@ -4846,19 +5397,39 @@ mod tests {
             U256::from(10_000_000_000_000_000_000u64),
             U256::from(1u64),
         );
+        let tx = fixture_tx();
 
         assert!(
             executor
-                .try_jit_liquidity(&small_v3, std::time::Instant::now())
+                .try_jit_liquidity(&small_v3, &tx, std::time::Instant::now())
                 .await
                 .expect("small jit candidate")
                 .is_none()
         );
         assert!(
             executor
-                .try_jit_liquidity(&large_v2, std::time::Instant::now())
+                .try_jit_liquidity(&large_v2, &tx, std::time::Instant::now())
                 .await
                 .expect("v2 jit candidate")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn jit_liquidity_skips_when_live_executor_lacks_open_entry() {
+        let mut executor = dummy_executor_for_tests().await;
+        executor.executor = Some(Address::repeat_byte(0x77));
+        let observed = sample_swap(
+            RouterKind::V3Like,
+            U256::from(10_000_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+        let tx = fixture_tx();
+        assert!(
+            executor
+                .try_jit_liquidity(&observed, &tx, std::time::Instant::now())
+                .await
+                .expect("live executor probe")
                 .is_none()
         );
     }
@@ -4879,6 +5450,12 @@ mod tests {
 
         assert!(executor.is_unguarded_competitor_swap(&unguarded));
         assert!(!executor.is_unguarded_competitor_swap(&guarded));
+        let zero_min = sample_swap(
+            RouterKind::V3Like,
+            U256::from(5_000_000_000_000_000_000u64),
+            U256::ZERO,
+        );
+        assert!(executor.is_unguarded_competitor_swap(&zero_min));
     }
 
     #[tokio::test]
@@ -5685,24 +6262,7 @@ mod tests {
         );
         assert!(!bot_trapping_should_plan(exec.sandwich_attacks_enabled));
         assert!(bot_trapping_should_plan(true));
-        let tx: Transaction = serde_json::from_value(serde_json::json!({
-            "hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "nonce": "0x1",
-            "blockHash": null,
-            "blockNumber": null,
-            "transactionIndex": null,
-            "from": "0x1111111111111111111111111111111111111111",
-            "to": "0x2222222222222222222222222222222222222222",
-            "value": "0x0",
-            "gas": "0x5208",
-            "gasPrice": "0x1",
-            "input": "0x38ed1739",
-            "v": "0x1b",
-            "r": "0x1",
-            "s": "0x1",
-            "type": "0x0"
-        }))
-        .expect("fixture tx");
+        let tx = fixture_tx();
         let submitted = exec
             .try_bot_trapping_bait_arb(
                 &tx,
@@ -5725,6 +6285,68 @@ mod tests {
         assert!(
             rows.is_empty(),
             "bot-trapping must not write planned candidates while sandwich is off"
+        );
+    }
+
+    #[tokio::test]
+    async fn bot_trapping_trap_stays_shadow_and_does_not_submit_live() {
+        let mut exec = dummy_executor_for_tests().await;
+        exec.sandwich_attacks_enabled = true;
+        let observed = sample_swap(
+            RouterKind::V2Like,
+            U256::from(5_000_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+        let tx = fixture_tx();
+        let submitted = exec
+            .try_bot_trapping_bait_arb(
+                &tx,
+                &observed,
+                SwapDirection::Other,
+                Address::repeat_byte(0x33),
+                std::time::Instant::now(),
+            )
+            .await
+            .expect("trap");
+        assert!(
+            submitted
+                .as_deref()
+                .is_none_or(|hash| hash.starts_with("shadow:")),
+            "trap must not return a live submission hash"
+        );
+        assert!(exec.dry_run);
+    }
+
+    #[test]
+    fn mev_share_stays_backrun_only_and_v4_front_run_is_supported() {
+        assert!(
+            StrategyExecutor::mev_share_front_run_unavailable_reason()
+                .contains("victim transaction is not available")
+        );
+        assert!(StrategyExecutor::front_run_supported_for_observation(
+            RouterKind::V3Like
+        ));
+        assert!(StrategyExecutor::front_run_supported_for_observation(
+            RouterKind::V4Like
+        ));
+    }
+
+    #[test]
+    fn v4_hop_input_follows_zero_for_one() {
+        let hop = crate::services::strategy::decode::ObservedV4Hop {
+            pool_key: crate::services::strategy::decode::ObservedV4PoolKey {
+                currency0: Address::repeat_byte(0x01),
+                currency1: Address::repeat_byte(0x02),
+                fee: 3000,
+                tick_spacing: 60,
+                hooks: Address::ZERO,
+            },
+            zero_for_one: true,
+            hook_data: alloy::primitives::Bytes::new(),
+        };
+        assert_eq!(
+            StrategyExecutor::v4_hop_input_currency(&hop),
+            Address::repeat_byte(0x01)
         );
     }
 

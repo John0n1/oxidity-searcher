@@ -16,6 +16,49 @@ interface IERC20 {
     function allowance(address owner, address spender) external view returns (uint256);
 }
 
+interface INonfungiblePositionManager {
+    struct DecreaseLiquidityParams {
+        uint256 tokenId;
+        uint128 liquidity;
+        uint256 amount0Min;
+        uint256 amount1Min;
+        uint256 deadline;
+    }
+
+    struct CollectParams {
+        uint256 tokenId;
+        address recipient;
+        uint128 amount0Max;
+        uint128 amount1Max;
+    }
+
+    function balanceOf(address owner) external view returns (uint256);
+    function tokenOfOwnerByIndex(address owner, uint256 index) external view returns (uint256);
+    function positions(uint256 tokenId)
+        external
+        view
+        returns (
+            uint96 nonce,
+            address operator,
+            address token0,
+            address token1,
+            uint24 fee,
+            int24 tickLower,
+            int24 tickUpper,
+            uint128 liquidity,
+            uint256 feeGrowthInside0LastX128,
+            uint256 feeGrowthInside1LastX128,
+            uint128 tokensOwed0,
+            uint128 tokensOwed1
+        );
+    function decreaseLiquidity(DecreaseLiquidityParams calldata params)
+        external
+        payable
+        returns (uint256 amount0, uint256 amount1);
+    function collect(CollectParams calldata params) external payable returns (uint256 amount0, uint256 amount1);
+    function burn(uint256 tokenId) external payable;
+}
+
 interface IWETH {
     /// @notice Wrap native ETH into WETH.
     function deposit() external payable;
@@ -194,6 +237,11 @@ contract UnifiedHardenedExecutor is
     address public profitReceiver;
     bool public sweepProfitToEth;
     bool public paused;
+    bool public positionOpen;
+    uint256 public lastPositionTokenId;
+    address public lastPositionManager;
+    uint256 private openCapitalWeth;
+    uint256 private openCapitalEth;
     bool private executionActive;
     address private activeAavePool;
     bytes32 private aaveLoanContextHash;
@@ -221,6 +269,8 @@ contract UnifiedHardenedExecutor is
 
     event ArbitrageExecuted(uint256 surplus, address indexed token);
     event BundleExecuted(uint256 bribePaid);
+    event OpenBundleExecuted();
+    event PositionOpenStateUpdated(bool open);
     event ProfitReceiverUpdated(address indexed newReceiver);
     event SweepPreferenceUpdated(bool sweepToEth);
     event OwnershipTransferStarted(address indexed previousOwner, address indexed pendingOwner);
@@ -314,6 +364,13 @@ contract UnifiedHardenedExecutor is
     /// @notice Accepts native ETH transfers, including WETH unwrap proceeds.
     receive() external payable {}
 
+    /// @notice Accepts Uniswap V3 position NFTs minted to this executor.
+    /// @dev Required for `executeOpenBundle` JIT inventory. The live deployed executor
+    ///      does not implement this until the source contract is redeployed.
+    function onERC721Received(address, address, uint256, bytes calldata) external pure returns (bytes4) {
+        return this.onERC721Received.selector;
+    }
+
     /// @notice Restricts a function to the owner address.
     modifier onlyOwner() {
         if (msg.sender != owner) revert OnlyOwner();
@@ -378,7 +435,82 @@ contract UnifiedHardenedExecutor is
             }
         }
 
-        _settleDirectProfit(wethBalanceBefore, ethBalanceBefore);
+        if (positionOpen) {
+            _settleDirectProfit(openCapitalWeth, openCapitalEth);
+            positionOpen = false;
+            lastPositionTokenId = 0;
+            lastPositionManager = address(0);
+            openCapitalWeth = 0;
+            openCapitalEth = 0;
+            emit PositionOpenStateUpdated(false);
+        } else {
+            _settleDirectProfit(wethBalanceBefore, ethBalanceBefore);
+        }
+    }
+
+    /// @notice Executes owner calls without settling WETH+ETH, so inventory can stay
+    ///      outside the executor until a later `executeBundle` closes the position.
+    /// @dev Used to mint a concentrated-liquidity position before another swap and
+    ///      leave that position open. The live deployed executor does not have this
+    ///      entry until the contract is redeployed.
+    function executeOpenBundle(
+        address[] calldata targets,
+        bytes[] calldata payloads,
+        uint256[] calldata values
+    ) external payable onlyOwner whenNotPaused nonReentrantInitiation {
+        if (targets.length != payloads.length || targets.length != values.length) {
+            revert LengthMismatch();
+        }
+        if (targets.length == 0) revert LengthMismatch();
+
+        openCapitalWeth = IERC20(WETH).balanceOf(address(this));
+        openCapitalEth = address(this).balance;
+        _executeDirectCalls(targets, payloads, values);
+        positionOpen = true;
+        emit OpenBundleExecuted();
+        emit PositionOpenStateUpdated(true);
+    }
+
+    /// @notice Records the newest V3 position NFT held by this executor.
+    /// @dev Called from an open bundle after mint so a later close can unwind without
+    ///      the searcher knowing the token id before the mint lands.
+    function captureMintedPosition(address positionManager) external onlySelfOrOwner {
+        uint256 owned = INonfungiblePositionManager(positionManager).balanceOf(address(this));
+        if (owned == 0) revert InvalidAsset();
+        lastPositionManager = positionManager;
+        lastPositionTokenId =
+            INonfungiblePositionManager(positionManager).tokenOfOwnerByIndex(address(this), owned - 1);
+    }
+
+    /// @notice Decreases, collects, and burns the recorded V3 position back to this executor.
+    function unwindRecordedPosition(uint256 deadline) external onlySelfOrOwner {
+        address positionManager = lastPositionManager;
+        uint256 tokenId = lastPositionTokenId;
+        if (positionManager == address(0) || tokenId == 0) revert InvalidAsset();
+
+        (,,,,,,, uint128 liquidity,,,,) = INonfungiblePositionManager(positionManager).positions(tokenId);
+        if (liquidity > 0) {
+            INonfungiblePositionManager(positionManager).decreaseLiquidity(
+                INonfungiblePositionManager.DecreaseLiquidityParams({
+                    tokenId: tokenId,
+                    liquidity: liquidity,
+                    amount0Min: 0,
+                    amount1Min: 0,
+                    deadline: deadline
+                })
+            );
+        }
+        INonfungiblePositionManager(positionManager).collect(
+            INonfungiblePositionManager.CollectParams({
+                tokenId: tokenId,
+                recipient: address(this),
+                amount0Max: type(uint128).max,
+                amount1Max: type(uint128).max
+            })
+        );
+        INonfungiblePositionManager(positionManager).burn(tokenId);
+        lastPositionTokenId = 0;
+        lastPositionManager = address(0);
     }
 
     /// @notice Starts a Balancer flash loan session.
