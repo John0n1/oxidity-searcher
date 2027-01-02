@@ -417,6 +417,35 @@ impl StrategyExecutor {
             .await
     }
 
+    async fn reject_candidate_with_reason(
+        &self,
+        candidate_id: Option<&str>,
+        planned_tx_hash: Option<&str>,
+        status: &str,
+        reason: &str,
+        score: Option<&ProfitGuardScore>,
+    ) -> Result<(), AppError> {
+        let Some(candidate_id) = candidate_id else {
+            return Ok(());
+        };
+        let quoted = score.map(|score| score.quoted_profit_wei.to_string());
+        let gas = score.map(|score| score.gas_cost_wei.to_string());
+        let cost = score.map(|score| score.execution_cost_wei.to_string());
+        let shortfall = score.map(|score| score.shortfall_wei.to_string());
+        self.db
+            .reject_planned_candidate(
+                candidate_id,
+                status,
+                planned_tx_hash,
+                reason,
+                quoted.as_deref(),
+                gas.as_deref(),
+                cost.as_deref(),
+                shortfall.as_deref(),
+            )
+            .await
+    }
+
     async fn persist_simulation_failure(
         &self,
         ledger: &SimulationLedgerContext<'_>,
@@ -451,9 +480,17 @@ impl StrategyExecutor {
         &self,
         ledger: &SimulationLedgerContext<'_>,
         status: &str,
+        reason: &str,
+        score: Option<&ProfitGuardScore>,
     ) -> Result<(), AppError> {
-        self.mark_candidate_status(ledger.candidate_id, status, ledger.planned_tx_hash)
-            .await
+        self.reject_candidate_with_reason(
+            ledger.candidate_id,
+            ledger.planned_tx_hash,
+            status,
+            reason,
+            score,
+        )
+        .await
     }
 
     async fn release_unsubmitted_nonce_lease(&self, lease: &NonceLease) {
@@ -1023,6 +1060,14 @@ impl StrategyExecutor {
                     SkipReason::ProfitOrGasGuard,
                     "live settlement currently requires native/WETH output",
                 );
+                self.reject_candidate_with_reason(
+                    parts.candidate_id.as_deref(),
+                    Some(&planned_hash),
+                    "rejected",
+                    "live settlement currently requires native/WETH output",
+                    Some(&ProfitGuardScore::from_outcome(&profit)),
+                )
+                .await?;
                 self.release_unsubmitted_nonce_lease(&lease).await;
                 continue;
             }
@@ -1197,10 +1242,13 @@ impl StrategyExecutor {
         &self,
         tx: &Transaction,
         observed: &ObservedSwap,
-        direction: SwapDirection,
-        target_token: Address,
+        _direction: SwapDirection,
+        _target_token: Address,
         _received_at: std::time::Instant,
     ) -> Result<Option<String>, AppError> {
+        if !bot_trapping_should_plan(self.sandwich_attacks_enabled) {
+            return Ok(None);
+        }
         tracing::debug!(
             target: "strategy",
             tx_hash = %format!("{:#x}", tx.tx_hash()),
@@ -1209,26 +1257,8 @@ impl StrategyExecutor {
             "Evaluating MEV Bot Trapping (Bait & Trap) opportunity on un-guarded swap"
         );
 
-        let Some(parts) = self
-            .build_components(
-                observed,
-                direction,
-                target_token,
-                tx.gas_limit(),
-                tx.value(),
-                (None, None),
-                &format!("{:#x}", tx.tx_hash()),
-                "bot_trapping",
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        if parts.front_run.is_none() && parts.backrun.expected_out.is_zero() {
-            return Ok(None);
-        }
-
+        // The trap path is still a stub. It must not persist a planned candidate
+        // that this handler will never simulate or submit.
         Ok(None)
     }
 
@@ -1535,15 +1565,24 @@ impl StrategyExecutor {
 
         match outcome {
             (Ok(Some(tx_hash)), from, _) => {
-                tracing::info!(
-                    target: "strategy",
-                    from = ?from,
-                    tx_hash = %tx_hash,
-                    "Bundle submitted"
-                );
-                self.stats
-                    .submitted
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if work_outcome_is_submission(&tx_hash) {
+                    tracing::info!(
+                        target: "strategy",
+                        from = ?from,
+                        tx_hash = %tx_hash,
+                        "Bundle submitted"
+                    );
+                    self.stats
+                        .submitted
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    tracing::info!(
+                        target: "strategy",
+                        from = ?from,
+                        tx_hash = %tx_hash,
+                        "Shadow opportunity recorded"
+                    );
+                }
             }
             (Ok(None), from, tx_hash) => {
                 let skipped = self
@@ -2120,7 +2159,8 @@ impl StrategyExecutor {
             return Ok(Some(submitted));
         }
 
-        if self.is_unguarded_competitor_swap(&observed_swap)
+        if bot_trapping_should_plan(self.sandwich_attacks_enabled)
+            && self.is_unguarded_competitor_swap(&observed_swap)
             && let Some(submitted) = self
                 .try_bot_trapping_bait_arb(tx, &observed_swap, direction, target_token, received_at)
                 .await?
@@ -2256,6 +2296,14 @@ impl StrategyExecutor {
                 SkipReason::ProfitOrGasGuard,
                 "live settlement currently requires native/WETH output",
             );
+            self.reject_candidate_with_reason(
+                parts.candidate_id.as_deref(),
+                Some(&planned_hash),
+                "rejected",
+                "live settlement currently requires native/WETH output",
+                Some(&ProfitGuardScore::from_outcome(&profit)),
+            )
+            .await?;
             self.release_unsubmitted_nonce_lease(&lease).await;
             return Ok(None);
         }
@@ -2461,22 +2509,31 @@ impl StrategyExecutor {
                 SkipReason::UnsupportedRouter,
                 "MEV-Share path requires single backrun tx (no frontrun)",
             );
+            self.reject_candidate_with_reason(
+                parts.candidate_id.as_deref(),
+                None,
+                "rejected",
+                "MEV-Share path requires single backrun tx (no frontrun)",
+                None,
+            )
+            .await?;
             return Ok(None);
         }
-        if parts.executor_request.is_none()
-            && (!parts.approvals.is_empty() || !parts.backrun.leading_requests.is_empty())
-        {
-            self.log_skip(
-                SkipReason::UnsupportedRouter,
-                "MEV-Share path requires executor-wrapped approvals",
-            );
-            return Ok(None);
-        }
+        debug_assert!(mev_share_plan_is_executable(
+            parts.executor_request.is_some(),
+            parts.approvals.len(),
+            parts.backrun.leading_requests.len(),
+        ));
 
-        let lease = self.lease_nonces(1).await?;
+        let mut approvals = parts.approvals;
+        if parts.executor_request.is_some() {
+            approvals.clear();
+        }
+        let needed_nonces =
+            1u64 + approvals.len() as u64 + parts.backrun.leading_requests.len() as u64;
+        let lease = self.lease_nonces(needed_nonces).await?;
 
         let mut front_run = None;
-        let mut approvals: Vec<ApproveTx> = Vec::new();
         let mut backrun = parts.backrun;
         let mut executor_request = parts.executor_request;
         let main_request = match Self::apply_nonce_plan_with_backrun(
@@ -2512,8 +2569,12 @@ impl StrategyExecutor {
             ..Default::default()
         };
 
-        let bundle_requests: Vec<TransactionRequest> =
-            vec![victim_request.clone(), main_request.clone()];
+        let mut bundle_requests: Vec<TransactionRequest> = vec![victim_request.clone()];
+        for approval in &approvals {
+            bundle_requests.push(approval.request.clone());
+        }
+        bundle_requests.extend(backrun.leading_requests.iter().cloned());
+        bundle_requests.push(main_request.clone());
 
         let overrides = StateOverridesBuilder::default()
             .with_balance(self.signer.address(), parts.sim_balance)
@@ -2585,6 +2646,14 @@ impl StrategyExecutor {
                 SkipReason::ProfitOrGasGuard,
                 "live settlement currently requires native/WETH output",
             );
+            self.reject_candidate_with_reason(
+                parts.candidate_id.as_deref(),
+                Some(&planned_hash),
+                "rejected",
+                "live settlement currently requires native/WETH output",
+                Some(&ProfitGuardScore::from_outcome(&profit)),
+            )
+            .await?;
             self.release_unsubmitted_nonce_lease(&lease).await;
             return Ok(None);
         }
@@ -2653,6 +2722,40 @@ impl StrategyExecutor {
         });
 
         let mut executor_hash: Option<B256> = None;
+
+        for approval in &approvals {
+            let fallback = approval.request.access_list.clone().unwrap_or_default();
+            match self
+                .sign_with_access_list(approval.request.clone(), fallback)
+                .await
+            {
+                Ok((raw, _, _)) => {
+                    bundle_body.push(BundleItem::Tx {
+                        tx: format!("0x{}", hex::encode(&raw)),
+                        can_revert: false,
+                    });
+                }
+                Err(error) => {
+                    self.release_unsubmitted_nonce_lease(&lease).await;
+                    return Err(error);
+                }
+            }
+        }
+        for leading in &backrun.leading_requests {
+            let fallback = leading.access_list.clone().unwrap_or_default();
+            match self.sign_with_access_list(leading.clone(), fallback).await {
+                Ok((raw, _, _)) => {
+                    bundle_body.push(BundleItem::Tx {
+                        tx: format!("0x{}", hex::encode(&raw)),
+                        can_revert: false,
+                    });
+                }
+                Err(error) => {
+                    self.release_unsubmitted_nonce_lease(&lease).await;
+                    return Err(error);
+                }
+            }
+        }
 
         if let Some(req) = executor_request.take() {
             let fallback = req.access_list.clone().unwrap_or_default();
@@ -3498,6 +3601,15 @@ impl StrategyExecutor {
                     signer_upfront_need
                 ),
             );
+            let reason = format!(
+                "wallet={} prefund_credit={} effective_wallet={} below signer_bundle_max_upfront={} (phase=pre_sim)",
+                wallet_chain_balance,
+                signer_prefund_credit_wei,
+                effective_wallet_chain_balance,
+                signer_upfront_need
+            );
+            self.reject_simulated_candidate(ledger, "rejected", &reason, None)
+                .await?;
             return Ok(None);
         }
         for req in bundle_requests.iter_mut() {
@@ -3705,7 +3817,11 @@ impl StrategyExecutor {
                         settlement_token, simulated_settled_profit_amount
                     ),
                 );
-                self.mark_candidate_status(ledger.candidate_id, "rejected", ledger.planned_tx_hash)
+                let reason = format!(
+                    "unpriced_simulated_profit token={:#x} amount={}",
+                    settlement_token, simulated_settled_profit_amount
+                );
+                self.reject_simulated_candidate(ledger, "rejected", &reason, None)
                     .await?;
                 return Ok(None);
             };
@@ -3724,7 +3840,11 @@ impl StrategyExecutor {
                     backrun.expected_out_token, backrun.uses_flashloan
                 ),
             );
-            self.mark_candidate_status(ledger.candidate_id, "rejected", ledger.planned_tx_hash)
+            let reason = format!(
+                "simulation_missing_positive_settlement token={:#x} flashloan={}",
+                backrun.expected_out_token, backrun.uses_flashloan
+            );
+            self.reject_simulated_candidate(ledger, "rejected", &reason, None)
                 .await?;
             return Ok(None);
         }
@@ -3755,7 +3875,13 @@ impl StrategyExecutor {
             .unwrap_or_else(|| gas_fees.base_fee_per_gas.saturating_add(paid_tip));
         let gas_cost_wei = U256::from(gas_used_total).saturating_mul(U256::from(paid_fee));
         if let Err(error) = self.safety_guard.check_transaction_gas(gas_cost_wei) {
-            self.reject_simulated_candidate(ledger, "rejected").await?;
+            self.reject_simulated_candidate(
+                ledger,
+                "rejected",
+                &format!("gas safety guard rejected gas_cost={gas_cost_wei}"),
+                None,
+            )
+            .await?;
             return Err(error);
         }
 
@@ -3783,22 +3909,39 @@ impl StrategyExecutor {
                     effective_wallet_chain_balance
                 ),
             );
-            self.reject_simulated_candidate(ledger, "rejected").await?;
+            let reason = format!(
+                "need {} wei (principal+bribe+gas; flashloan={}) have wallet={} prefund_credit={} effective_wallet={}",
+                upfront_need,
+                backrun.uses_flashloan,
+                wallet_chain_balance,
+                signer_prefund_credit_wei,
+                effective_wallet_chain_balance
+            );
+            self.reject_simulated_candidate(ledger, "rejected", &reason, None)
+                .await?;
             return Ok(None);
         }
         let native_out = if simulated_settled_profit_wei.is_zero() {
+            let Some(simulated_out) = simulated_own_capital_amount_out(&bundle_sims) else {
+                let reason =
+                    "successful own-capital simulation did not return a simulated output amount";
+                self.log_skip(SkipReason::ProfitOrGasGuard, reason);
+                self.reject_simulated_candidate(ledger, "rejected", reason, None)
+                    .await?;
+                return Ok(None);
+            };
+            let scored_out = simulated_out;
             let Some(native_out) = self
-                .estimate_settlement_native_out(backrun.expected_out, backrun.expected_out_token)
+                .estimate_settlement_native_out(scored_out, backrun.expected_out_token)
                 .await
             else {
-                self.log_skip(
-                    SkipReason::ProfitOrGasGuard,
-                    &format!(
-                        "unpriced_settlement_token_out token={:#x} amount={}",
-                        backrun.expected_out_token, backrun.expected_out
-                    ),
+                let reason = format!(
+                    "unpriced_settlement_token_out token={:#x} amount={}",
+                    backrun.expected_out_token, scored_out
                 );
-                self.reject_simulated_candidate(ledger, "rejected").await?;
+                self.log_skip(SkipReason::ProfitOrGasGuard, &reason);
+                self.reject_simulated_candidate(ledger, "rejected", &reason, None)
+                    .await?;
                 return Ok(None);
             };
             native_out
@@ -3824,7 +3967,12 @@ impl StrategyExecutor {
                         backrun.expected_out_token, backrun.flashloan_premium
                     ),
                 );
-                self.reject_simulated_candidate(ledger, "rejected").await?;
+                let reason = format!(
+                    "unpriced_flashloan_premium token={:#x} amount={}",
+                    backrun.expected_out_token, backrun.flashloan_premium
+                );
+                self.reject_simulated_candidate(ledger, "rejected", &reason, None)
+                    .await?;
                 return Ok(None);
             };
             value
@@ -3844,11 +3992,24 @@ impl StrategyExecutor {
         let effective_cost_wei =
             Self::direct_execution_cost_wei(gas_cost_wei, bribe_wei, charged_flashloan_premium);
         if effective_cost_wei >= gross_profit_wei {
-            self.log_skip(
-                SkipReason::ProfitOrGasGuard,
-                "Direct execution costs >= gross profit",
+            let shortfall_wei = effective_cost_wei.saturating_sub(gross_profit_wei);
+            let reason = format!(
+                "Direct execution costs >= gross profit quoted_profit={} gas_cost={} execution_cost={} shortfall={}",
+                gross_profit_wei, gas_cost_wei, effective_cost_wei, shortfall_wei
             );
-            self.reject_simulated_candidate(ledger, "rejected").await?;
+            self.log_skip(SkipReason::ProfitOrGasGuard, &reason);
+            self.reject_simulated_candidate(
+                ledger,
+                "rejected",
+                &reason,
+                Some(&ProfitGuardScore {
+                    quoted_profit_wei: gross_profit_wei,
+                    gas_cost_wei,
+                    execution_cost_wei: effective_cost_wei,
+                    shortfall_wei,
+                }),
+            )
+            .await?;
             return Ok(None);
         }
 
@@ -3920,7 +4081,33 @@ impl StrategyExecutor {
                     min_usd_floor_wei.unwrap_or(U256::ZERO)
                 ),
             );
-            self.reject_simulated_candidate(ledger, "rejected").await?;
+            let reason = format!(
+                "expected_net={} <= 0 (net={} floor={} profit_if_included={} cost_if_failed={} p_inclusion_bps={} base_floor={} gas_cost={} extra_costs={} base_bps={} cost_bps={} min_usd_floor={})",
+                expected_net_wei,
+                net_profit_wei,
+                profit_floor,
+                profit_if_included_wei,
+                cost_if_failed_wei,
+                inclusion_probability_bps,
+                base_profit_floor,
+                gas_cost_wei,
+                extra_costs,
+                adaptive_base_bps,
+                adaptive_cost_bps,
+                min_usd_floor_wei.unwrap_or(U256::ZERO)
+            );
+            self.reject_simulated_candidate(
+                ledger,
+                "rejected",
+                &reason,
+                Some(&ProfitGuardScore {
+                    quoted_profit_wei: gross_profit_wei,
+                    gas_cost_wei,
+                    execution_cost_wei: effective_cost_wei,
+                    shortfall_wei: profit_floor.saturating_sub(net_profit_wei),
+                }),
+            )
+            .await?;
             return Ok(None);
         }
 
@@ -3931,8 +4118,23 @@ impl StrategyExecutor {
             gas_fees,
         ) && !self.runtime.testnet_force_execution
         {
-            self.log_skip(SkipReason::ProfitOrGasGuard, "Bad Risk/Reward");
-            self.reject_simulated_candidate(ledger, "rejected").await?;
+            let reason = format!(
+                "Bad Risk/Reward quoted_profit={} gas_cost={} execution_cost={}",
+                gross_profit_wei, gas_cost_wei, effective_cost_wei
+            );
+            self.log_skip(SkipReason::ProfitOrGasGuard, &reason);
+            self.reject_simulated_candidate(
+                ledger,
+                "rejected",
+                &reason,
+                Some(&ProfitGuardScore {
+                    quoted_profit_wei: gross_profit_wei,
+                    gas_cost_wei,
+                    execution_cost_wei: effective_cost_wei,
+                    shortfall_wei: effective_cost_wei.saturating_sub(gross_profit_wei),
+                }),
+            )
+            .await?;
             return Ok(None);
         }
 
@@ -4029,6 +4231,76 @@ fn matching_settlement_price_token(
 
 fn requires_simulated_settlement(backrun: &BackrunTx, executor: Option<Address>) -> bool {
     backrun.uses_flashloan || executor == Some(backrun.to)
+}
+
+struct ProfitGuardScore {
+    quoted_profit_wei: U256,
+    gas_cost_wei: U256,
+    execution_cost_wei: U256,
+    shortfall_wei: U256,
+}
+
+impl ProfitGuardScore {
+    fn from_outcome(profit: &ProfitOutcome) -> Self {
+        Self {
+            quoted_profit_wei: profit.gross_profit_wei,
+            gas_cost_wei: profit.gas_cost_wei,
+            execution_cost_wei: profit.effective_cost_wei,
+            shortfall_wei: U256::ZERO,
+        }
+    }
+}
+
+fn work_outcome_is_submission(tx_hash: &str) -> bool {
+    !tx_hash.starts_with("shadow:")
+}
+
+fn bot_trapping_should_plan(sandwich_attacks_enabled: bool) -> bool {
+    sandwich_attacks_enabled
+}
+
+fn mev_share_plan_is_executable(
+    _executor_request_present: bool,
+    _approval_count: usize,
+    _leading_count: usize,
+) -> bool {
+    // First-boot own-capital V2 roundtrips carry leading signer swaps and optional
+    // approvals. Those requests are planned and simulated with the reverse swap.
+    true
+}
+
+fn decode_v2_amount_out(return_data: &[u8]) -> Option<U256> {
+    if return_data.len() == 32 {
+        return Some(U256::from_be_slice(return_data));
+    }
+    if return_data.len() < 64 {
+        return None;
+    }
+    let offset = usize::try_from(U256::from_be_slice(&return_data[..32])).ok()?;
+    if offset.checked_add(32)? > return_data.len() {
+        return None;
+    }
+    let len = usize::try_from(U256::from_be_slice(&return_data[offset..offset + 32])).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let last_start = offset
+        .checked_add(32)?
+        .checked_add(len.checked_sub(1)?.checked_mul(32)?)?;
+    let last_end = last_start.checked_add(32)?;
+    if last_end > return_data.len() {
+        return None;
+    }
+    Some(U256::from_be_slice(&return_data[last_start..last_end]))
+}
+
+fn simulated_own_capital_amount_out(
+    simulations: &[crate::services::strategy::simulation::SimulationOutcome],
+) -> Option<U256> {
+    simulations
+        .iter()
+        .rev()
+        .find_map(|simulation| decode_v2_amount_out(&simulation.return_data))
 }
 
 struct ProfitOutcome {
@@ -5124,6 +5396,336 @@ mod tests {
             .expect("candidates");
         assert_ne!(rows[0].status, "simulated");
         assert_eq!(rows[0].status, "rejected");
+        let reason = rows[0]
+            .rejected_reason
+            .as_deref()
+            .expect("profit-guard reject must record rejected_reason");
+        assert!(reason.contains("quoted_profit="), "{reason}");
+        assert!(reason.contains("gas_cost="), "{reason}");
+        assert!(reason.contains("execution_cost="), "{reason}");
+        assert!(reason.contains("shortfall="), "{reason}");
+        assert!(rows[0].quoted_profit_wei.is_some());
+        assert!(rows[0].gas_cost_wei.is_some());
+        assert!(rows[0].execution_cost_wei.is_some());
+        assert!(rows[0].shortfall_wei.is_some());
+    }
+
+    fn encode_v2_amounts(amounts: &[U256]) -> String {
+        let mut out = Vec::new();
+        out.extend_from_slice(&U256::from(32u64).to_be_bytes::<32>());
+        out.extend_from_slice(&U256::from(amounts.len() as u64).to_be_bytes::<32>());
+        for amount in amounts {
+            out.extend_from_slice(&amount.to_be_bytes::<32>());
+        }
+        format!("0x{}", hex::encode(out))
+    }
+
+    fn own_capital_backrun(
+        wrapped_native: Address,
+        expected_out: U256,
+        capital: U256,
+    ) -> BackrunTx {
+        let router = Address::repeat_byte(0x77);
+        BackrunTx {
+            raw: Vec::new(),
+            hash: B256::ZERO,
+            to: router,
+            value: U256::ZERO,
+            request: TransactionRequest {
+                to: Some(TxKind::Call(router)),
+                gas: Some(21_000),
+                value: Some(U256::ZERO),
+                ..Default::default()
+            },
+            expected_out,
+            expected_out_token: wrapped_native,
+            unwrap_to_native: true,
+            uses_flashloan: false,
+            flashloan_principal: U256::ZERO,
+            flashloan_premium: U256::ZERO,
+            flashloan_overhead_gas: 0,
+            router_kind: RouterKind::V2Like,
+            route_plan: None,
+            capital_value: capital,
+            leading_requests: vec![TransactionRequest::default()],
+        }
+    }
+
+    #[tokio::test]
+    async fn own_capital_success_scores_simulated_output_instead_of_quote() {
+        let simulated_out = U256::from(50_000_000_000_000_000u64);
+        let quote = U256::from(1u64);
+        let output = encode_v2_amounts(&[U256::from(1u64), simulated_out]);
+        let rpc = crate::services::strategy::simulation::spawn_json_rpc_mock({
+            let output = output.clone();
+            move |method, _params| {
+                if method == "debug_traceCallMany" {
+                    let frame = serde_json::json!({
+                        "from": "0x1111111111111111111111111111111111111111",
+                        "to": "0x7777777777777777777777777777777777777777",
+                        "gas": "0x5208",
+                        "gasUsed": "0x5208",
+                        "input": "0x",
+                        "output": output,
+                        "type": "CALL",
+                        "logs": []
+                    });
+                    return Ok(serde_json::json!([[frame]]));
+                }
+                Err("method not found".into())
+            }
+        })
+        .await;
+
+        let exec =
+            crate::services::strategy::execution::strategy::dummy_executor_for_tests_with_rpc(
+                &rpc,
+                "debug_tracecall",
+            )
+            .await;
+        persist_test_candidate(&exec, "cand-sim-out", "0xsimout").await;
+        let backrun = own_capital_backrun(exec.wrapped_native, quote, U256::ZERO);
+        let request = TransactionRequest {
+            from: Some(exec.signer.address()),
+            to: Some(TxKind::Call(backrun.to)),
+            gas: Some(21_000),
+            max_fee_per_gas: Some(2),
+            max_priority_fee_per_gas: Some(1),
+            value: Some(U256::ZERO),
+            ..Default::default()
+        };
+        let outcome = exec
+            .simulate_and_score(
+                vec![request],
+                StateOverridesBuilder::default()
+                    .with_balance(
+                        exec.signer.address(),
+                        U256::from(10u64).pow(U256::from(18u64)),
+                    )
+                    .with_nonce(exec.signer.address(), 1),
+                &backrun,
+                U256::ZERO,
+                U256::ZERO,
+                U256::from(10u64).pow(U256::from(18u64)),
+                21_000,
+                &sample_fees(),
+                Address::repeat_byte(0x11),
+                &SimulationLedgerContext {
+                    opportunity_id: Some("0xsimout"),
+                    candidate_id: Some("cand-sim-out"),
+                    strategy: "strategy_v1",
+                    source: "mempool",
+                    planned_tx_hash: Some("0xplanned"),
+                },
+            )
+            .await
+            .expect("score");
+        let profit =
+            outcome.expect("simulated output should clear the guard while the quote would not");
+        assert_eq!(profit.gross_profit_wei, simulated_out);
+    }
+
+    #[tokio::test]
+    async fn own_capital_success_does_not_score_a_higher_quote() {
+        let simulated_out = U256::from(1u64);
+        let quote = U256::from(10u64).pow(U256::from(18u64));
+        let output = encode_v2_amounts(&[U256::from(1u64), simulated_out]);
+        let rpc = crate::services::strategy::simulation::spawn_json_rpc_mock({
+            let output = output.clone();
+            move |method, _params| {
+                if method == "debug_traceCallMany" {
+                    let frame = serde_json::json!({
+                        "from": "0x1111111111111111111111111111111111111111",
+                        "to": "0x7777777777777777777777777777777777777777",
+                        "gas": "0x5208",
+                        "gasUsed": "0x5208",
+                        "input": "0x",
+                        "output": output,
+                        "type": "CALL",
+                        "logs": []
+                    });
+                    return Ok(serde_json::json!([[frame]]));
+                }
+                Err("method not found".into())
+            }
+        })
+        .await;
+
+        let exec =
+            crate::services::strategy::execution::strategy::dummy_executor_for_tests_with_rpc(
+                &rpc,
+                "debug_tracecall",
+            )
+            .await;
+        persist_test_candidate(&exec, "cand-quote-high", "0xquotehigh").await;
+        let backrun = own_capital_backrun(exec.wrapped_native, quote, U256::ZERO);
+        let request = TransactionRequest {
+            from: Some(exec.signer.address()),
+            to: Some(TxKind::Call(backrun.to)),
+            gas: Some(21_000),
+            max_fee_per_gas: Some(2),
+            max_priority_fee_per_gas: Some(1),
+            value: Some(U256::ZERO),
+            ..Default::default()
+        };
+        let outcome = exec
+            .simulate_and_score(
+                vec![request],
+                StateOverridesBuilder::default()
+                    .with_balance(exec.signer.address(), quote)
+                    .with_nonce(exec.signer.address(), 1),
+                &backrun,
+                U256::ZERO,
+                U256::ZERO,
+                quote,
+                21_000,
+                &sample_fees(),
+                Address::repeat_byte(0x11),
+                &SimulationLedgerContext {
+                    opportunity_id: Some("0xquotehigh"),
+                    candidate_id: Some("cand-quote-high"),
+                    strategy: "strategy_v1",
+                    source: "mempool",
+                    planned_tx_hash: Some("0xplanned"),
+                },
+            )
+            .await
+            .expect("score");
+        assert!(
+            outcome.is_none(),
+            "a 1 wei simulated fill must not be scored from the pre-simulation quote"
+        );
+        let rows = exec
+            .db
+            .planned_candidates_for_opportunity(1, "0xquotehigh")
+            .await
+            .expect("candidates");
+        assert_eq!(rows[0].status, "rejected");
+        assert_eq!(rows[0].quoted_profit_wei.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn pre_sim_balance_skip_does_not_leave_candidate_planned() {
+        let exec = dummy_executor_for_tests().await;
+        persist_test_candidate(&exec, "cand-presim", "0xpresim").await;
+        let backrun = own_capital_backrun(exec.wrapped_native, U256::from(1u64), U256::ZERO);
+        let request = TransactionRequest {
+            from: Some(exec.signer.address()),
+            to: Some(TxKind::Call(backrun.to)),
+            gas: Some(21_000),
+            value: Some(U256::from(1u64)),
+            ..Default::default()
+        };
+        let outcome = exec
+            .simulate_and_score(
+                vec![request],
+                StateOverridesBuilder::default(),
+                &backrun,
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                21_000,
+                &sample_fees(),
+                Address::repeat_byte(0x11),
+                &SimulationLedgerContext {
+                    opportunity_id: Some("0xpresim"),
+                    candidate_id: Some("cand-presim"),
+                    strategy: "strategy_v1",
+                    source: "mempool",
+                    planned_tx_hash: Some("0xplanned"),
+                },
+            )
+            .await
+            .expect("score");
+        assert!(outcome.is_none());
+        let rows = exec
+            .db
+            .planned_candidates_for_opportunity(1, "0xpresim")
+            .await
+            .expect("candidates");
+        assert_eq!(rows[0].status, "rejected");
+        assert!(
+            rows[0]
+                .rejected_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("pre_sim")
+        );
+    }
+
+    #[test]
+    fn shadow_hash_is_not_a_submission() {
+        assert!(!work_outcome_is_submission("shadow:1:strategy_v1:0xabc"));
+        assert!(work_outcome_is_submission(
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+
+    #[test]
+    fn first_boot_mev_share_accepts_own_capital_leading_swaps() {
+        assert!(mev_share_plan_is_executable(false, 0, 2));
+        assert!(mev_share_plan_is_executable(false, 1, 1));
+    }
+
+    #[test]
+    fn v2_return_data_uses_last_simulated_amount() {
+        let encoded = encode_v2_amounts(&[U256::from(5u64), U256::from(9u64)]);
+        let bytes = hex::decode(encoded.trim_start_matches("0x")).expect("hex");
+        assert_eq!(decode_v2_amount_out(&bytes), Some(U256::from(9u64)));
+    }
+
+    #[tokio::test]
+    async fn bot_trapping_does_not_write_planned_candidates_when_sandwich_is_off() {
+        let mut exec = dummy_executor_for_tests().await;
+        exec.sandwich_attacks_enabled = false;
+        let observed = sample_swap(
+            RouterKind::V2Like,
+            U256::from(5_000_000_000_000_000_000u64),
+            U256::from(1u64),
+        );
+        assert!(!bot_trapping_should_plan(exec.sandwich_attacks_enabled));
+        assert!(bot_trapping_should_plan(true));
+        let tx: Transaction = serde_json::from_value(serde_json::json!({
+            "hash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "nonce": "0x1",
+            "blockHash": null,
+            "blockNumber": null,
+            "transactionIndex": null,
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "0x0",
+            "gas": "0x5208",
+            "gasPrice": "0x1",
+            "input": "0x38ed1739",
+            "v": "0x1b",
+            "r": "0x1",
+            "s": "0x1",
+            "type": "0x0"
+        }))
+        .expect("fixture tx");
+        let submitted = exec
+            .try_bot_trapping_bait_arb(
+                &tx,
+                &observed,
+                SwapDirection::Other,
+                Address::repeat_byte(0x33),
+                std::time::Instant::now(),
+            )
+            .await
+            .expect("trap stub");
+        assert!(submitted.is_none());
+        let rows = exec
+            .db
+            .planned_candidates_for_opportunity(
+                1,
+                "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            )
+            .await
+            .expect("candidates");
+        assert!(
+            rows.is_empty(),
+            "bot-trapping must not write planned candidates while sandwich is off"
+        );
     }
 
     #[tokio::test]

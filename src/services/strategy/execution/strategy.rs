@@ -176,7 +176,6 @@ pub fn classify_allowlist_entry(name: &str) -> AllowlistCategory {
         || lower.contains("shared_liquidity_registry")
         || lower.contains("position_manager")
         || lower.contains("sequencer_inbox")
-        || lower.contains("settlement")
         || lower.contains("seadrop")
         || lower.contains("depository")
         || lower.contains("factory")
@@ -2140,7 +2139,11 @@ mod tests {
         );
         assert_eq!(
             classify_allowlist_entry("COW_SWAP_SETTLEMENT"),
-            AllowlistCategory::Infra
+            AllowlistCategory::Routers
+        );
+        assert_eq!(
+            classify_allowlist_entry("SOME_SETTLEMENT_HELPER"),
+            AllowlistCategory::Routers
         );
         assert_eq!(
             classify_allowlist_entry("OKX_DEX_ROUTER_V6"),

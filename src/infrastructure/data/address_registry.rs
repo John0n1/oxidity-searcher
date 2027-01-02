@@ -164,16 +164,17 @@ async fn validate_optional(
     label: &str,
 ) -> Option<Address> {
     let a = addr?;
-    if has_code(provider, a).await {
-        Some(a)
-    } else {
-        tracing::warn!(
-            target: "registry",
-            address = %format!("{:#x}", a),
-            label,
-            "Address has no code; dropping"
-        );
-        None
+    match code_presence(provider, a).await {
+        CodePresence::Present | CodePresence::Unknown => Some(a),
+        CodePresence::Absent => {
+            tracing::warn!(
+                target: "registry",
+                address = %format!("{:#x}", a),
+                label,
+                "Address has no code; dropping"
+            );
+            None
+        }
     }
 }
 
@@ -184,15 +185,16 @@ async fn validate_address_list(
 ) -> Vec<Address> {
     let mut out = Vec::new();
     for a in addrs {
-        if has_code(provider, a).await {
-            out.push(a);
-        } else {
-            tracing::warn!(
-                target: "registry",
-                address = %format!("{:#x}", a),
-                label,
-                "Address has no code; dropping"
-            );
+        match code_presence(provider, a).await {
+            CodePresence::Present | CodePresence::Unknown => out.push(a),
+            CodePresence::Absent => {
+                tracing::warn!(
+                    target: "registry",
+                    address = %format!("{:#x}", a),
+                    label,
+                    "Address has no code; dropping"
+                );
+            }
         }
     }
     out
@@ -205,36 +207,108 @@ pub async fn validate_address_map(
 ) -> HashMap<String, Address> {
     let mut out = HashMap::new();
     for (k, v) in addrs {
-        if has_code(provider, v).await {
-            out.insert(k, v);
-        } else {
-            tracing::warn!(
-                target: "registry",
-                address = %format!("{:#x}", v),
-                key = %k,
-                label,
-                "Address has no code; dropping"
-            );
+        match code_presence(provider, v).await {
+            CodePresence::Present | CodePresence::Unknown => {
+                out.insert(k, v);
+            }
+            CodePresence::Absent => {
+                tracing::warn!(
+                    target: "registry",
+                    address = %format!("{:#x}", v),
+                    key = %k,
+                    label,
+                    "Address has no code; dropping"
+                );
+            }
         }
     }
     out
 }
 
-async fn has_code(provider: &HttpProvider, addr: Address) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodePresence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+pub(crate) fn classify_code_result<E>(result: Result<bool, E>) -> CodePresence {
+    match result {
+        Ok(true) => CodePresence::Present,
+        Ok(false) => CodePresence::Absent,
+        Err(_) => CodePresence::Unknown,
+    }
+}
+
+async fn code_presence(provider: &HttpProvider, addr: Address) -> CodePresence {
     match provider.get_code_at(addr).await {
-        Ok(code) => !code.is_empty(),
+        Ok(code) => classify_code_result::<()>(Ok(!code.is_empty())),
         Err(e) => {
             tracing::warn!(
                 target: "registry",
                 address = %format!("{:#x}", addr),
                 error = %e,
-                "Failed to fetch code; treating as invalid"
+                "Failed to fetch code; keeping address because the RPC error is not missing code"
             );
-            false
+            CodePresence::Unknown
         }
     }
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::provider::HttpProvider;
+    use url::Url;
+
+    #[test]
+    fn rpc_error_is_not_classified_as_missing_code() {
+        assert_eq!(
+            classify_code_result::<&str>(Ok(true)),
+            CodePresence::Present
+        );
+        assert_eq!(
+            classify_code_result::<&str>(Ok(false)),
+            CodePresence::Absent
+        );
+        assert_eq!(
+            classify_code_result::<&str>(Err("rate limited")),
+            CodePresence::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_address_map_keeps_entry_when_get_code_errors() {
+        let rpc = crate::services::strategy::simulation::spawn_json_rpc_mock(|method, _params| {
+            if method == "eth_getCode" {
+                return Err("provider unavailable".into());
+            }
+            Err("method not found".into())
+        })
+        .await;
+        let provider = HttpProvider::new_http(Url::parse(&rpc).unwrap());
+        let addr = Address::repeat_byte(0x42);
+        let mut input = HashMap::new();
+        input.insert("FEED".to_string(), addr);
+        let kept = validate_address_map(&provider, input, "chainlink_feeds").await;
+        assert_eq!(kept.get("FEED"), Some(&addr));
+    }
+
+    #[tokio::test]
+    async fn validate_address_map_drops_entry_with_empty_code() {
+        let rpc = crate::services::strategy::simulation::spawn_json_rpc_mock(|method, _params| {
+            if method == "eth_getCode" {
+                return Ok(serde_json::json!("0x"));
+            }
+            Err("method not found".into())
+        })
+        .await;
+        let provider = HttpProvider::new_http(Url::parse(&rpc).unwrap());
+        let mut input = HashMap::new();
+        input.insert("FEED".to_string(), Address::repeat_byte(0x42));
+        let kept = validate_address_map(&provider, input, "chainlink_feeds").await;
+        assert!(kept.is_empty());
+    }
+}
 
 crate::coverage_floor_pad_test!(220);

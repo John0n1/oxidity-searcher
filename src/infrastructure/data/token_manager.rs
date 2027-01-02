@@ -147,10 +147,8 @@ impl TokenManager {
                         target: "token_manager",
                         address = %format!("{:#x}", addr),
                         error = %e,
-                        "Failed to validate token code; marking invalid"
+                        "Failed to validate token code; leaving token unchanged because the RPC error is not missing code"
                     );
-                    self.invalid_tokens.insert((chain_id, *addr));
-                    invalid += 1;
                 }
             }
         }
@@ -180,6 +178,44 @@ mod tests {
             tags: vec!["Tier1".to_string(), "NATIVE".to_string()],
         };
         assert!(TokenManager::is_native_token(&info));
+    }
+
+    #[tokio::test]
+    async fn rpc_code_error_does_not_mark_token_invalid() {
+        let rpc = crate::services::strategy::simulation::spawn_json_rpc_mock(|method, _params| {
+            if method == "eth_getCode" {
+                return Err("provider unavailable".into());
+            }
+            if method == "eth_call" {
+                return Ok(serde_json::json!(
+                    "0x0000000000000000000000000000000000000000000000000000000000000012"
+                ));
+            }
+            Err("method not found".into())
+        })
+        .await;
+        let provider = crate::network::provider::HttpProvider::new_http(
+            url::Url::parse(&rpc).expect("rpc url"),
+        );
+        let addr = alloy::primitives::Address::repeat_byte(0x11);
+        let mut tokens = std::collections::HashMap::new();
+        tokens.insert(
+            addr,
+            TokenInfo {
+                symbol: "AAA".to_string(),
+                decimals: 18,
+                tags: vec!["tier1".to_string()],
+            },
+        );
+        let mut tokens_by_chain = std::collections::HashMap::new();
+        tokens_by_chain.insert(1, tokens);
+        let manager = TokenManager {
+            tokens_by_chain,
+            invalid_tokens: dashmap::DashSet::new(),
+        };
+        let invalid = manager.validate_chain_addresses(&provider, 1).await;
+        assert_eq!(invalid, 0);
+        assert_eq!(manager.decimals(1, addr), Some(18));
     }
 
     #[test]
