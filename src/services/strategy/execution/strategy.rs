@@ -2429,10 +2429,10 @@ mod tests {
             100_000_000_000, // 100 gwei
         )
         .expect("backrun value");
-        // With wallet <0.1 ETH, max divisor (4,6) applies; gas buffer will cap to wallet/6.
+        let gas_buffer = U256::from(220_000u64).saturating_mul(U256::from(100_000_000_000u64));
         assert!(
-            value <= wallet / U256::from(6u64),
-            "value should be capped by wallet/gas buffer"
+            value <= wallet.saturating_sub(gas_buffer),
+            "value should be capped by spendable capital after gas"
         );
     }
 

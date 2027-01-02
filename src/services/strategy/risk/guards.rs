@@ -576,6 +576,24 @@ impl StrategyExecutor {
         gas_limit_hint: u64,
         max_fee_per_gas: u128,
     ) -> Result<U256, AppError> {
+        Self::dynamic_backrun_value_with_gas_reserve(
+            observed_in,
+            wallet_balance,
+            slippage_bps,
+            gas_limit_hint,
+            max_fee_per_gas,
+            true,
+        )
+    }
+
+    pub(crate) fn dynamic_backrun_value_with_gas_reserve(
+        observed_in: U256,
+        wallet_balance: U256,
+        slippage_bps: u64,
+        gas_limit_hint: u64,
+        max_fee_per_gas: u128,
+        reserve_native_gas: bool,
+    ) -> Result<U256, AppError> {
         let mut value =
             observed_in.saturating_mul(U256::from(slippage_bps)) / U256::from(10_000u64);
 
@@ -591,16 +609,13 @@ impl StrategyExecutor {
             value = min_backrun;
         }
 
-        let (max_divisor, gas_buffer_divisor) = Self::backrun_divisors(wallet_balance);
-        let mut max_value = wallet_balance
-            .checked_div(U256::from(max_divisor))
-            .unwrap_or(wallet_balance);
         let gas_buffer =
             U256::from(max_fee_per_gas).saturating_mul(U256::from(gas_limit_hint.max(210_000)));
-        if gas_buffer > wallet_balance / U256::from(gas_buffer_divisor) {
-            max_value = wallet_balance
-                .checked_div(U256::from(gas_buffer_divisor))
-                .unwrap_or(wallet_balance);
+        let max_value = Self::own_capital_size_cap(wallet_balance, gas_buffer, reserve_native_gas);
+        if max_value.is_zero() {
+            return Err(AppError::Strategy(
+                "No spendable capital remains after reserving gas".into(),
+            ));
         }
         if value > max_value {
             value = max_value;
@@ -613,6 +628,68 @@ impl StrategyExecutor {
         Ok(value)
     }
 
+    pub(crate) fn planning_balance_for_capital(real_balance: U256) -> U256 {
+        real_balance
+    }
+
+    pub(crate) fn spendable_own_capital(wallet_balance: U256, gas_reserve: U256) -> U256 {
+        wallet_balance.saturating_sub(gas_reserve)
+    }
+
+    pub(crate) fn own_capital_size_cap(
+        wallet_balance: U256,
+        gas_reserve: U256,
+        reserve_native_gas: bool,
+    ) -> U256 {
+        if !reserve_native_gas {
+            return wallet_balance;
+        }
+        let spendable = Self::spendable_own_capital(wallet_balance, gas_reserve);
+        if spendable.is_zero() {
+            return U256::ZERO;
+        }
+        // Small wallets may use remaining capital after gas. Larger wallets keep a
+        // balance-scaled ceiling so one trade does not commit the whole book.
+        if Self::balance_to_eth_f64(wallet_balance) < 0.03 {
+            return spendable;
+        }
+        let (max_divisor, _) = Self::backrun_divisors(wallet_balance);
+        let divisor_cap = wallet_balance
+            .checked_div(U256::from(max_divisor.max(1)))
+            .unwrap_or(spendable);
+        spendable.min(divisor_cap.max(U256::from(1u64)))
+    }
+
+    pub(crate) fn quoted_edge_clears_cost(
+        round_trip_out: U256,
+        principal: U256,
+        execution_cost: U256,
+    ) -> bool {
+        round_trip_out > principal && round_trip_out.saturating_sub(principal) > execution_cost
+    }
+
+    pub(crate) fn cap_signal_arb_size(
+        pool_sized: U256,
+        spendable: U256,
+        seed_floor: U256,
+    ) -> Option<U256> {
+        if spendable.is_zero() {
+            return None;
+        }
+        let capped = pool_sized.min(spendable);
+        if capped.is_zero() {
+            return None;
+        }
+        if capped < seed_floor && spendable < seed_floor {
+            return None;
+        }
+        Some(capped.max(U256::from(1u64)))
+    }
+
+    pub(crate) fn own_capital_reverse_input_bps() -> u64 {
+        10_000
+    }
+
     pub(crate) async fn pool_backrun_value(
         &self,
         observed: &ObservedSwap,
@@ -620,6 +697,26 @@ impl StrategyExecutor {
         slippage_bps: u64,
         gas_limit_hint: u64,
         gas_fees: &GasFees,
+    ) -> Result<Option<U256>, AppError> {
+        self.pool_backrun_value_with_gas_reserve(
+            observed,
+            wallet_balance,
+            slippage_bps,
+            gas_limit_hint,
+            gas_fees,
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn pool_backrun_value_with_gas_reserve(
+        &self,
+        observed: &ObservedSwap,
+        wallet_balance: U256,
+        slippage_bps: u64,
+        gas_limit_hint: u64,
+        gas_fees: &GasFees,
+        reserve_native_gas: bool,
     ) -> Result<Option<U256>, AppError> {
         let gas_floor = U256::from(gas_limit_hint.max(210_000))
             .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
@@ -634,19 +731,11 @@ impl StrategyExecutor {
             .unwrap_or(U256::ZERO);
         base = base.max(min_backrun);
 
-        let (max_divisor, gas_buffer_divisor) = Self::backrun_divisors(wallet_balance);
-        let mut max_value = wallet_balance
-            .checked_div(U256::from(max_divisor))
-            .unwrap_or(wallet_balance);
         let gas_buffer = U256::from(gas_fees.max_fee_per_gas)
             .saturating_mul(U256::from(gas_limit_hint.max(210_000)));
-        if gas_buffer > wallet_balance / U256::from(gas_buffer_divisor) {
-            max_value = wallet_balance
-                .checked_div(U256::from(gas_buffer_divisor))
-                .unwrap_or(wallet_balance);
-        }
-        if max_value < min_backrun {
-            max_value = min_backrun;
+        let max_value = Self::own_capital_size_cap(wallet_balance, gas_buffer, reserve_native_gas);
+        if max_value.is_zero() {
+            return Ok(None);
         }
         if base > max_value {
             base = max_value;
@@ -696,20 +785,20 @@ impl StrategyExecutor {
                 Some(v) => v,
                 None => continue,
             };
-            if round_trip <= candidate {
+            if !Self::quoted_edge_clears_cost(round_trip, candidate, overhead_cost) {
                 continue;
             }
-            let profit = round_trip.saturating_sub(candidate);
-            if profit <= overhead_cost {
-                continue;
-            }
-            let margin = profit.saturating_sub(overhead_cost);
+            let margin = round_trip
+                .saturating_sub(candidate)
+                .saturating_sub(overhead_cost);
             if margin > best_margin {
                 best_margin = margin;
                 best_value = Some(candidate);
             }
         }
 
+        // A same-pool quote on current reserves is often fee-negative before the victim
+        // swap. Keep returning None so the builder can reprice after victim impact.
         Ok(best_value)
     }
 
@@ -756,12 +845,13 @@ impl StrategyExecutor {
         gas_limit_hint: u64,
         max_fee_per_gas: u128,
     ) -> Result<U256, AppError> {
-        Self::dynamic_backrun_value(
+        Self::dynamic_backrun_value_with_gas_reserve(
             observed_in,
             wallet_balance,
             slippage_bps,
             gas_limit_hint,
             max_fee_per_gas,
+            true,
         )
     }
 
@@ -1052,5 +1142,80 @@ mod tests {
         );
         assert_eq!(floor, U256::from(150_000_000_000_000u64));
         assert!(floor < *MIN_PROFIT_THRESHOLD_WEI);
+    }
+
+    #[test]
+    fn planning_balance_uses_real_capital_not_a_shadow_floor() {
+        let real = U256::from(12_000_000_000_000_000u64);
+        assert_eq!(StrategyExecutor::planning_balance_for_capital(real), real);
+        assert!(
+            StrategyExecutor::planning_balance_for_capital(real)
+                < U256::from(500_000_000_000_000_000u128)
+        );
+    }
+
+    #[test]
+    fn spendable_capital_reserves_gas_and_can_be_small() {
+        let wallet = U256::from(40_000_000_000_000_000u64);
+        let gas = U256::from(8_000_000_000_000_000u64);
+        assert_eq!(
+            StrategyExecutor::spendable_own_capital(wallet, gas),
+            U256::from(32_000_000_000_000_000u64)
+        );
+        assert_eq!(
+            StrategyExecutor::spendable_own_capital(gas, wallet),
+            U256::ZERO
+        );
+    }
+
+    #[test]
+    fn quoted_edge_must_clear_principal_and_cost() {
+        let principal = U256::from(1_000u64);
+        let cost = U256::from(50u64);
+        assert!(!StrategyExecutor::quoted_edge_clears_cost(
+            U256::from(1_040u64),
+            principal,
+            cost
+        ));
+        assert!(StrategyExecutor::quoted_edge_clears_cost(
+            U256::from(1_051u64),
+            principal,
+            cost
+        ));
+    }
+
+    #[test]
+    fn signal_arb_size_is_capped_by_spendable_capital() {
+        let seed = U256::from(3_000u64);
+        assert_eq!(
+            StrategyExecutor::cap_signal_arb_size(U256::from(9_000u64), U256::from(4_000u64), seed),
+            Some(U256::from(4_000u64))
+        );
+        assert_eq!(
+            StrategyExecutor::cap_signal_arb_size(U256::from(9_000u64), U256::from(2_000u64), seed),
+            None
+        );
+    }
+
+    #[test]
+    fn own_capital_reverse_unwinds_full_quoted_amount() {
+        assert_eq!(StrategyExecutor::own_capital_reverse_input_bps(), 10_000);
+    }
+
+    #[test]
+    fn small_wallet_can_use_spendable_capital_after_gas() {
+        let wallet = U256::from(12_000_000_000_000_000u64);
+        let gas = U256::from(2_000_000_000_000_000u64);
+        assert_eq!(
+            StrategyExecutor::own_capital_size_cap(wallet, gas, true),
+            U256::from(10_000_000_000_000_000u64)
+        );
+        let large = U256::from(1_000_000_000_000_000_000u128);
+        let large_cap = StrategyExecutor::own_capital_size_cap(large, gas, true);
+        assert!(large_cap < large.saturating_sub(gas));
+        assert_eq!(
+            StrategyExecutor::own_capital_size_cap(large, gas, false),
+            large
+        );
     }
 }

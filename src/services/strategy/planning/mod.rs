@@ -78,6 +78,11 @@ pub struct BackrunTx {
     pub flashloan_overhead_gas: u64,
     pub router_kind: RouterKind,
     pub route_plan: Option<RoutePlan>,
+    /// Native/WETH capital committed by the signer. For an EOA roundtrip this is the
+    /// forward-swap value, which is not present on the closing reverse request.
+    pub capital_value: U256,
+    /// Signer-owned swaps that must execute before `request`, such as the EOA forward leg.
+    pub leading_requests: Vec<TransactionRequest>,
 }
 
 pub struct FrontRunTx {
@@ -1538,9 +1543,16 @@ impl StrategyExecutor {
                 flashloan_overhead_gas: overhead_gas,
                 router_kind: RouterKind::V3Like,
                 route_plan,
+                capital_value: U256::ZERO,
+                leading_requests: Vec::new(),
             });
         }
 
+        if self.executor.is_none() {
+            return Err(AppError::Strategy(
+                "Own-capital V3/V2 cross-venue backrun requires a configured executor".into(),
+            ));
+        }
         if borrow_asset != self.wrapped_native {
             return Err(AppError::Strategy(
                 "Owned-capital token-denominated cross-venue backrun requires inventory".into(),
@@ -1579,6 +1591,8 @@ impl StrategyExecutor {
             flashloan_overhead_gas: 0,
             router_kind: RouterKind::V3Like,
             route_plan,
+            capital_value: value,
+            leading_requests: Vec::new(),
         })
     }
 
@@ -1833,6 +1847,118 @@ impl StrategyExecutor {
             flashloan_overhead_gas: overhead_gas,
             router_kind: RouterKind::V4Like,
             route_plan,
+            capital_value: U256::ZERO,
+            leading_requests: Vec::new(),
+        })
+    }
+
+    async fn build_eoa_v2_roundtrip(
+        &self,
+        forward_router: Address,
+        reverse_router: Address,
+        path: Vec<Address>,
+        rev_path: Vec<Address>,
+        value: U256,
+        reverse_amount_in: U256,
+        reverse_expected_out: U256,
+        reverse_min_out: U256,
+        gas_fees: &GasFees,
+        gas_limit_hint: u64,
+        nonce: u64,
+    ) -> Result<BackrunTx, AppError> {
+        let signer = self.signer.address();
+        let slippage_bps = self.effective_slippage_bps();
+        let forward_out = self
+            .quote_v2_path_with_router_fallback(forward_router, &path, value)
+            .await
+            .ok_or_else(|| AppError::Strategy("EOA forward V2 quote failed".into()))?;
+        let forward_min_out = forward_out
+            .saturating_mul(U256::from(10_000u64.saturating_sub(slippage_bps)))
+            / U256::from(10_000u64);
+        let forward_calldata = self.reserve_cache.build_v2_swap_payload(
+            path.clone(),
+            value,
+            forward_min_out,
+            signer,
+            false,
+            self.wrapped_native,
+        );
+        let forward_gas = gas_limit_hint.clamp(160_000, 280_000);
+        let (forward_raw, forward_request, _) = self
+            .sign_swap_request(
+                forward_router,
+                forward_gas,
+                value,
+                gas_fees.max_fee_per_gas,
+                gas_fees.max_priority_fee_per_gas,
+                nonce,
+                forward_calldata,
+                StrategyExecutor::build_access_list(forward_router, &path),
+            )
+            .await?;
+        let _ = forward_raw;
+
+        let target_token = *path
+            .last()
+            .ok_or_else(|| AppError::Strategy("EOA roundtrip path is empty".into()))?;
+        let mut leading_requests = vec![forward_request];
+        if self
+            .needs_approval(target_token, reverse_router, reverse_amount_in)
+            .await?
+        {
+            let approval = self
+                .build_approval_tx(
+                    target_token,
+                    reverse_router,
+                    reverse_amount_in,
+                    gas_fees.max_fee_per_gas,
+                    gas_fees.max_priority_fee_per_gas,
+                    nonce.saturating_add(1),
+                )
+                .await?;
+            leading_requests.push(approval.request);
+        }
+
+        let reverse_calldata = self.reserve_cache.build_v2_swap_payload(
+            rev_path.clone(),
+            reverse_amount_in,
+            reverse_min_out,
+            signer,
+            false,
+            self.wrapped_native,
+        );
+        let reverse_gas = gas_limit_hint.clamp(160_000, 280_000);
+        let reverse_nonce = nonce.saturating_add(leading_requests.len() as u64);
+        let (raw, request, hash) = self
+            .sign_swap_request(
+                reverse_router,
+                reverse_gas,
+                U256::ZERO,
+                gas_fees.max_fee_per_gas,
+                gas_fees.max_priority_fee_per_gas,
+                reverse_nonce,
+                reverse_calldata,
+                StrategyExecutor::build_access_list(reverse_router, &rev_path),
+            )
+            .await?;
+
+        Ok(BackrunTx {
+            raw,
+            hash,
+            to: reverse_router,
+            value: U256::ZERO,
+            request,
+            expected_out: reverse_expected_out,
+            expected_out_token: self.wrapped_native,
+            unwrap_to_native: true,
+            uses_flashloan: false,
+            flashloan_principal: U256::ZERO,
+            flashloan_premium: U256::ZERO,
+            flashloan_overhead_gas: 0,
+            router_kind: RouterKind::V2Like,
+            route_plan: None,
+            capital_value: value,
+            leading_requests,
         })
     }
 
@@ -1881,22 +2007,24 @@ impl StrategyExecutor {
             match observed.router_kind {
                 RouterKind::V2Like => {
                     let mut value = match self
-                        .pool_backrun_value(
+                        .pool_backrun_value_with_gas_reserve(
                             observed,
                             wallet_balance,
                             self.effective_slippage_bps(),
                             gas_limit_hint,
                             gas_fees,
+                            !use_flashloan,
                         )
                         .await?
                     {
                         Some(v) => v,
-                        None => StrategyExecutor::dynamic_backrun_value(
+                        None => StrategyExecutor::dynamic_backrun_value_with_gas_reserve(
                             observed.amount_in,
                             wallet_balance,
                             self.effective_slippage_bps(),
                             gas_limit_hint,
                             gas_fees.max_fee_per_gas,
+                            !use_flashloan,
                         )?,
                     };
                     // The caller uses `wallet_balance` as an explicit notional ceiling for
@@ -2126,17 +2254,15 @@ impl StrategyExecutor {
                         );
                         let forward_payload = Bytes::from(forward_calldata);
                         let rev_path = vec![target_token, self.wrapped_native];
-                        // Fee-on-transfer/taxed tokens can leave the executor with less than the
-                        // quoted forward minimum. For flashloans we still need near-full unwind
-                        // for repayment viability; keep non-flashloan path conservative.
+                        // Flashloans unwind the quoted forward amount so repayment can clear.
+                        // Own capital unwinds the slippage-protected forward minimum, which is the
+                        // amount the forward swap is guaranteed to deliver.
                         let reverse_input_bps = if use_flashloan {
                             self.flashloan_reverse_input_bps()
                         } else {
-                            9_000
+                            StrategyExecutor::own_capital_reverse_input_bps()
                         };
                         let reverse_quote_input_base = if use_flashloan {
-                            // For flashloan repayment viability, size reverse quote from the
-                            // forward quote baseline instead of forward min-out.
                             tokens_out
                         } else {
                             forward_min_out
@@ -2316,6 +2442,36 @@ impl StrategyExecutor {
                             self.wrapped_native,
                         );
                         let reverse_payload = Bytes::from(reverse_calldata);
+                        if !use_flashloan && !reverse_quote_missing {
+                            let gas_cost = U256::from(gas_limit_hint.max(210_000))
+                                .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
+                            if !StrategyExecutor::quoted_edge_clears_cost(
+                                reverse_expected_out,
+                                value,
+                                gas_cost,
+                            ) {
+                                return Err(AppError::Strategy(
+                                    "Quoted roundtrip edge cannot clear execution cost".into(),
+                                ));
+                            }
+                        }
+                        if !use_flashloan && self.executor.is_none() {
+                            return self
+                                .build_eoa_v2_roundtrip(
+                                    forward_router,
+                                    reverse_router,
+                                    path.clone(),
+                                    rev_path.clone(),
+                                    value,
+                                    reverse_amount_in,
+                                    reverse_expected_out,
+                                    reverse_min_out,
+                                    gas_fees,
+                                    gas_limit_hint,
+                                    nonce,
+                                )
+                                .await;
+                        }
                         if use_flashloan {
                             // Build forward+reverse callbacks inside flashloan to guarantee round-trip.
                             let callbacks = Self::flashloan_roundtrip_callbacks(
@@ -2355,6 +2511,8 @@ impl StrategyExecutor {
                                 flashloan_overhead_gas: overhead_gas,
                                 router_kind: observed.router_kind,
                                 route_plan: None,
+                                capital_value: U256::ZERO,
+                                leading_requests: Vec::new(),
                             });
                         }
                         let (_executor, raw, request, hash) = self
@@ -2384,6 +2542,8 @@ impl StrategyExecutor {
                             flashloan_overhead_gas: 0,
                             router_kind: observed.router_kind,
                             route_plan: None,
+                            capital_value: value,
+                            leading_requests: Vec::new(),
                         });
                     }
                     let starts_with_wrapped = path.first().copied() == Some(self.wrapped_native);
@@ -2418,6 +2578,8 @@ impl StrategyExecutor {
                         flashloan_premium: U256::ZERO,
                         flashloan_overhead_gas: 0,
                         router_kind: observed.router_kind,
+                        capital_value: tx_value,
+                        leading_requests: Vec::new(),
                         route_plan: self
                             .best_route_plan(
                                 if has_wrapped {
@@ -2470,22 +2632,24 @@ impl StrategyExecutor {
                             .await;
                     }
                     let mut value = match self
-                        .pool_backrun_value(
+                        .pool_backrun_value_with_gas_reserve(
                             observed,
                             wallet_balance,
                             self.effective_slippage_bps(),
                             gas_limit_hint,
                             gas_fees,
+                            !use_flashloan,
                         )
                         .await?
                     {
                         Some(v) => v,
-                        None => StrategyExecutor::dynamic_backrun_value(
+                        None => StrategyExecutor::dynamic_backrun_value_with_gas_reserve(
                             observed.amount_in,
                             wallet_balance,
                             self.effective_slippage_bps(),
                             gas_limit_hint,
                             gas_fees.max_fee_per_gas,
+                            !use_flashloan,
                         )?,
                     };
                     if use_flashloan && has_wrapped {
@@ -2549,6 +2713,19 @@ impl StrategyExecutor {
                         };
                         let reverse_expected_out =
                             self.quote_v3_path(&reverse_path, reverse_amount_in).await?;
+                        if !use_flashloan {
+                            let gas_cost = U256::from(gas_limit_hint.max(210_000))
+                                .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
+                            if !StrategyExecutor::quoted_edge_clears_cost(
+                                reverse_expected_out,
+                                value,
+                                gas_cost,
+                            ) {
+                                return Err(AppError::Strategy(
+                                    "Quoted V3 roundtrip edge cannot clear execution cost".into(),
+                                ));
+                            }
+                        }
                         if use_flashloan {
                             if self.reject_same_router_negative_roundtrip()
                                 && reverse_expected_out <= value
@@ -2702,7 +2879,14 @@ impl StrategyExecutor {
                                 flashloan_overhead_gas: overhead_gas,
                                 router_kind: observed.router_kind,
                                 route_plan: None,
+                                capital_value: U256::ZERO,
+                                leading_requests: Vec::new(),
                             });
+                        }
+                        if self.executor.is_none() {
+                            return Err(AppError::Strategy(
+                                "Own-capital V3 roundtrip requires a configured executor".into(),
+                            ));
                         }
                         let (_executor, raw, request, hash) = self
                             .build_atomic_executor_roundtrip_tx(
@@ -2731,6 +2915,8 @@ impl StrategyExecutor {
                             flashloan_overhead_gas: 0,
                             router_kind: observed.router_kind,
                             route_plan: None,
+                            capital_value: value,
+                            leading_requests: Vec::new(),
                         });
                     }
                     let tx_value = if !use_flashloan
@@ -2778,6 +2964,8 @@ impl StrategyExecutor {
                         flashloan_premium: U256::ZERO,
                         flashloan_overhead_gas: 0,
                         router_kind: observed.router_kind,
+                        capital_value: tx_value,
+                        leading_requests: Vec::new(),
                         route_plan: self
                             .best_route_plan(
                                 if has_wrapped {
@@ -3020,6 +3208,8 @@ impl StrategyExecutor {
                 flashloan_premium: U256::ZERO,
                 flashloan_overhead_gas: 0,
                 router_kind: observed.router_kind,
+                capital_value: value,
+                leading_requests: Vec::new(),
                 route_plan: self
                     .best_route_plan(
                         target_token,

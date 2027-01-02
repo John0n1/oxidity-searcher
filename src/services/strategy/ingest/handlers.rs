@@ -754,11 +754,16 @@ impl StrategyExecutor {
         })
     }
 
-    fn is_liquidation_signal_tx(&self, tx: &Transaction, to_addr: Address) -> bool {
-        if self.aave_pool.map(|pool| pool == to_addr).unwrap_or(false) {
-            return true;
-        }
+    fn is_liquidation_signal_tx(&self, tx: &Transaction, _to_addr: Address) -> bool {
         let Some(selector) = Self::selector(tx.input()) else {
+            return false;
+        };
+        Self::liquidation_selectors().contains(&selector)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn liquidation_signal_from_input(input: &[u8]) -> bool {
+        let Some(selector) = Self::selector(input) else {
             return false;
         };
         Self::liquidation_selectors().contains(&selector)
@@ -846,6 +851,18 @@ impl StrategyExecutor {
             return Ok(None);
         }
 
+        let (gas_fees, real_balance) = self.per_block_inputs().await?;
+        let gas_reserve = U256::from(gas_hint.max(210_000))
+            .saturating_mul(U256::from(3u64))
+            .saturating_mul(U256::from(gas_fees.max_fee_per_gas));
+        let spendable = StrategyExecutor::spendable_own_capital(
+            StrategyExecutor::planning_balance_for_capital(real_balance),
+            gas_reserve,
+        );
+        if spendable.is_zero() {
+            return Ok(None);
+        }
+
         for token in candidates.into_iter().take(max_attempts) {
             let dynamic_amount_in = if let Some(res) = self
                 .reserve_cache
@@ -872,6 +889,26 @@ impl StrategyExecutor {
             } else {
                 seed_floor.max(U256::from(1u64))
             };
+
+            let Some(dynamic_amount_in) =
+                StrategyExecutor::cap_signal_arb_size(dynamic_amount_in, spendable, seed_floor)
+            else {
+                continue;
+            };
+            if let Some(quoted_out) = self
+                .reserve_cache
+                .quote_v2_path(&[self.wrapped_native, token], dynamic_amount_in)
+                && let Some(round_trip) = self
+                    .reserve_cache
+                    .quote_v2_path(&[token, self.wrapped_native], quoted_out)
+                && !StrategyExecutor::quoted_edge_clears_cost(
+                    round_trip,
+                    dynamic_amount_in,
+                    gas_reserve,
+                )
+            {
+                continue;
+            }
 
             let min_out = if let Some(quoted_out) = self
                 .reserve_cache
@@ -913,7 +950,8 @@ impl StrategyExecutor {
             if parts.executor_request.is_some() {
                 approvals.clear();
             }
-            let needed_nonces = 1u64 + approvals.len() as u64;
+            let needed_nonces =
+                1u64 + approvals.len() as u64 + parts.backrun.leading_requests.len() as u64;
             let lease = self.lease_nonces(needed_nonces).await?;
             let mut front_run = None;
             let mut backrun = parts.backrun;
@@ -936,6 +974,7 @@ impl StrategyExecutor {
             for approval in &approvals {
                 bundle_requests.push(approval.request.clone());
             }
+            bundle_requests.extend(backrun.leading_requests.iter().cloned());
             bundle_requests.push(main_request.clone());
 
             let overrides = StateOverridesBuilder::default()
@@ -1046,6 +1085,7 @@ impl StrategyExecutor {
             let plan = BundlePlan {
                 front_run: None,
                 approvals: approvals.iter().map(|a| a.request.clone()).collect(),
+                follow_ups: backrun.leading_requests.clone(),
                 main: main_request.clone(),
                 victims: Vec::new(),
             };
@@ -1438,6 +1478,11 @@ impl StrategyExecutor {
             planned = planned.saturating_add(gas);
         }
 
+        for leading in &backrun.leading_requests {
+            let gas = leading.gas.unwrap_or(180_000).clamp(70_000, 280_000);
+            planned = planned.saturating_add(gas);
+        }
+
         let main_req = executor_request.as_ref().unwrap_or(&backrun.request);
         let main_default = gas_limit_hint.max(self.probe_gas_limit(backrun.to));
         let main_gas = main_req.gas.unwrap_or(main_default).clamp(100_000, 500_000);
@@ -1455,7 +1500,12 @@ impl StrategyExecutor {
             .saturating_mul(105)
             .checked_div(100)
             .unwrap_or(planned);
-        with_headroom.max(baseline_gas).clamp(120_000, 650_000)
+        let gas_cap = if backrun.leading_requests.is_empty() {
+            650_000
+        } else {
+            1_200_000
+        };
+        with_headroom.max(baseline_gas).clamp(120_000, gas_cap)
     }
 
     pub async fn process_work(self: std::sync::Arc<Self>, work: StrategyWork) {
@@ -2105,7 +2155,10 @@ impl StrategyExecutor {
         if executor_request.is_some() {
             approvals.clear();
         }
-        let needed_nonces = 1u64 + front_run.is_some() as u64 + approvals.len() as u64;
+        let needed_nonces = 1u64
+            + front_run.is_some() as u64
+            + approvals.len() as u64
+            + backrun.leading_requests.len() as u64;
         let lease = self.lease_nonces(needed_nonces).await?;
         let main_request = match Self::apply_nonce_plan_with_backrun(
             &lease,
@@ -2131,6 +2184,7 @@ impl StrategyExecutor {
             bundle_requests.push(f.request.clone());
         }
         bundle_requests.push(victim_request.clone());
+        bundle_requests.extend(backrun.leading_requests.iter().cloned());
         bundle_requests.push(main_request.clone());
 
         let overrides = StateOverridesBuilder::default()
@@ -2191,7 +2245,7 @@ impl StrategyExecutor {
             path_len = observed_swap.path.len(),
             path = ?observed_swap.path,
             router = ?observed_swap.router,
-            used_mock_balance = self.dry_run,
+            used_mock_balance = false,
             sandwich = front_run.is_some(),
             "Strategy evaluation"
         );
@@ -2263,6 +2317,7 @@ impl StrategyExecutor {
         let plan = BundlePlan {
             front_run: front_run.as_ref().map(|f| f.request.clone()),
             approvals: approvals.iter().map(|a| a.request.clone()).collect(),
+            follow_ups: backrun.leading_requests.clone(),
             main: main_request.clone(),
             victims: vec![tx.inner.encoded_2718()],
         };
@@ -2408,7 +2463,9 @@ impl StrategyExecutor {
             );
             return Ok(None);
         }
-        if parts.executor_request.is_none() && !parts.approvals.is_empty() {
+        if parts.executor_request.is_none()
+            && (!parts.approvals.is_empty() || !parts.backrun.leading_requests.is_empty())
+        {
             self.log_skip(
                 SkipReason::UnsupportedRouter,
                 "MEV-Share path requires executor-wrapped approvals",
@@ -2516,7 +2573,7 @@ impl StrategyExecutor {
             path_len = observed_swap.path.len(),
             path = ?observed_swap.path,
             router = ?observed_swap.router,
-            used_mock_balance = self.dry_run,
+            used_mock_balance = false,
             profit_floor_wei = %StrategyExecutor::dynamic_profit_floor(parts.wallet_balance),
             sandwich = false,
             "MEV-Share strategy evaluation"
@@ -2573,7 +2630,7 @@ impl StrategyExecutor {
                 wallet_eth = self.amount_to_display(parts.wallet_balance, self.wrapped_native),
                 path_len = observed_swap.path.len(),
                 router = ?observed_swap.router,
-                used_mock_balance = self.dry_run,
+                used_mock_balance = false,
                 profit_floor_wei = %StrategyExecutor::dynamic_profit_floor(parts.wallet_balance),
                 sandwich = false,
                 "Dry-run only: simulated profitable MEV-Share bundle (not sent)"
@@ -2700,16 +2757,7 @@ impl StrategyExecutor {
         self.boost_fees(&mut gas_fees, fee_hints.0, fee_hints.1);
         let hard_cap = self.hard_gas_cap_wei();
 
-        let (wallet_chain_balance, _) = if self.dry_run {
-            let gas_headroom = U256::from(gas_limit_hint) * U256::from(gas_fees.max_fee_per_gas);
-            let value_headroom = victim_value.saturating_mul(U256::from(2u64));
-            let mock = gas_headroom
-                .saturating_add(value_headroom)
-                .max(U256::from(500_000_000_000_000_000u128)); // floor 0.5 ETH
-            (mock, true)
-        } else {
-            (real_balance, false)
-        };
+        let wallet_chain_balance = StrategyExecutor::planning_balance_for_capital(real_balance);
 
         if self.router_is_risky(observed_swap.router) {
             self.log_skip(SkipReason::RouterRevertRate, "router failure rate too high");
@@ -3346,6 +3394,7 @@ impl StrategyExecutor {
         Ok((gas_fees, wallet_balance))
     }
 
+    #[cfg(test)]
     fn apply_nonce_plan(
         lease: &NonceLease,
         front_run: &mut Option<FrontRunTx>,
@@ -3376,15 +3425,43 @@ impl StrategyExecutor {
         backrun: &mut BackrunTx,
         executor_request: &mut Option<TransactionRequest>,
     ) -> Result<TransactionRequest, AppError> {
+        let needed = 1u64
+            + front_run.is_some() as u64
+            + approvals.len() as u64
+            + backrun.leading_requests.len() as u64;
+        if needed > lease.count && lease.count != 0 {
+            return Err(AppError::Strategy("nonce lease too small".into()));
+        }
+        let mut nonce_cursor = lease.base;
+        for app in approvals.iter_mut() {
+            app.request.nonce = Some(nonce_cursor);
+            nonce_cursor = nonce_cursor.saturating_add(1);
+        }
+        if let Some(f) = front_run.as_mut() {
+            f.request.nonce = Some(nonce_cursor);
+            nonce_cursor = nonce_cursor.saturating_add(1);
+        }
+        for leading in backrun.leading_requests.iter_mut() {
+            leading.nonce = Some(nonce_cursor);
+            nonce_cursor = nonce_cursor.saturating_add(1);
+        }
         let mut main = executor_request
             .clone()
             .unwrap_or_else(|| backrun.request.clone());
-        Self::apply_nonce_plan(lease, front_run, approvals, &mut main)?;
+        main.nonce = Some(nonce_cursor);
         if let Some(exec) = executor_request.as_mut() {
             exec.nonce = main.nonce;
         }
         backrun.request.nonce = main.nonce;
         Ok(main)
+    }
+
+    fn scoring_capital_value(backrun: &BackrunTx) -> U256 {
+        if backrun.capital_value.is_zero() {
+            backrun.request.value.unwrap_or(U256::ZERO)
+        } else {
+            backrun.capital_value
+        }
     }
 
     async fn simulate_and_score(
@@ -3685,7 +3762,7 @@ impl StrategyExecutor {
         // Separate wallet funding from economic principal. Flashloan principal is
         // not required upfront, but it must still be removed from full swap output
         // before the result can be called profit.
-        let backrun_value = backrun.request.value.unwrap_or(U256::ZERO);
+        let backrun_value = Self::scoring_capital_value(backrun);
         let wallet_principal_wei =
             Self::wallet_principal_wei(backrun_value, bribe_wei, attack_value_eth);
         let upfront_need = Self::required_wallet_upfront_wei(
@@ -4026,6 +4103,92 @@ mod tests {
     }
 
     #[test]
+    fn apply_nonce_plan_places_eoa_follow_ups_before_reverse() {
+        let lease = NonceLease {
+            block: 1,
+            base: 20,
+            count: 3,
+        };
+        let mut backrun = BackrunTx {
+            raw: Vec::new(),
+            hash: B256::ZERO,
+            to: Address::ZERO,
+            value: U256::ZERO,
+            request: TransactionRequest::default(),
+            expected_out: U256::ZERO,
+            expected_out_token: Address::ZERO,
+            unwrap_to_native: true,
+            uses_flashloan: false,
+            flashloan_principal: U256::ZERO,
+            flashloan_premium: U256::ZERO,
+            flashloan_overhead_gas: 0,
+            router_kind: RouterKind::V2Like,
+            route_plan: None,
+            capital_value: U256::from(5u64),
+            leading_requests: vec![TransactionRequest::default(), TransactionRequest::default()],
+        };
+        let mut approvals = Vec::new();
+        let main = StrategyExecutor::apply_nonce_plan_with_backrun(
+            &lease,
+            &mut None,
+            approvals.as_mut_slice(),
+            &mut backrun,
+            &mut None,
+        )
+        .expect("nonce plan");
+        assert_eq!(backrun.leading_requests[0].nonce, Some(20));
+        assert_eq!(backrun.leading_requests[1].nonce, Some(21));
+        assert_eq!(main.nonce, Some(22));
+        assert_eq!(backrun.request.nonce, Some(22));
+    }
+
+    #[test]
+    fn scoring_uses_forward_capital_when_reverse_request_has_zero_value() {
+        let backrun = BackrunTx {
+            raw: Vec::new(),
+            hash: B256::ZERO,
+            to: Address::ZERO,
+            value: U256::ZERO,
+            request: TransactionRequest {
+                value: Some(U256::ZERO),
+                ..Default::default()
+            },
+            expected_out: U256::from(9u64),
+            expected_out_token: Address::ZERO,
+            unwrap_to_native: true,
+            uses_flashloan: false,
+            flashloan_principal: U256::ZERO,
+            flashloan_premium: U256::ZERO,
+            flashloan_overhead_gas: 0,
+            router_kind: RouterKind::V2Like,
+            route_plan: None,
+            capital_value: U256::from(7u64),
+            leading_requests: Vec::new(),
+        };
+        assert_eq!(
+            StrategyExecutor::scoring_capital_value(&backrun),
+            U256::from(7u64)
+        );
+    }
+
+    #[test]
+    fn liquidation_signal_requires_a_liquidation_selector() {
+        let liquidation = {
+            let hash = keccak256("liquidationCall(address,address,address,uint256,bool)");
+            hash[..4].to_vec()
+        };
+        let supply = {
+            let hash = keccak256("supply(address,uint256,address,uint16)");
+            hash[..4].to_vec()
+        };
+        assert!(StrategyExecutor::liquidation_signal_from_input(
+            &liquidation
+        ));
+        assert!(!StrategyExecutor::liquidation_signal_from_input(&supply));
+        assert!(!StrategyExecutor::liquidation_signal_from_input(&[]));
+    }
+
+    #[test]
     fn required_wallet_upfront_includes_principal_without_flashloan() {
         let upfront = StrategyExecutor::required_wallet_upfront_wei(
             false,
@@ -4323,6 +4486,8 @@ mod tests {
             flashloan_overhead_gas: 200_000,
             router_kind: crate::services::strategy::decode::RouterKind::V2Like,
             route_plan: None,
+            capital_value: U256::ZERO,
+            leading_requests: Vec::new(),
         };
 
         let planned =
@@ -4330,6 +4495,32 @@ mod tests {
 
         // 500k main gas with 5% headroom; no extra flashloan overhead should be added.
         assert_eq!(planned, 525_000);
+    }
+
+    #[tokio::test]
+    async fn adaptive_min_bundle_gas_includes_eoa_leading_swaps() {
+        let exec = dummy_executor_for_tests().await;
+        let mut backrun = executor_backrun(
+            Address::from([0x33; 20]),
+            Address::from([0x44; 20]),
+            U256::ZERO,
+        );
+        backrun.request.gas = Some(180_000);
+        backrun.leading_requests = vec![
+            TransactionRequest {
+                gas: Some(180_000),
+                ..Default::default()
+            },
+            TransactionRequest {
+                gas: Some(70_000),
+                ..Default::default()
+            },
+        ];
+
+        let planned =
+            exec.adaptive_min_bundle_gas_from_plan(120_000, 220_000, &[], &None, &backrun, &None);
+        // 180k + 70k leading + 180k reverse, plus 5% headroom.
+        assert_eq!(planned, 451_500);
     }
 
     fn sample_swap(router_kind: RouterKind, amount_in: U256, min_out: U256) -> ObservedSwap {
@@ -4624,6 +4815,8 @@ mod tests {
             flashloan_overhead_gas: 0,
             router_kind: RouterKind::V2Like,
             route_plan: None,
+            capital_value: U256::ZERO,
+            leading_requests: Vec::new(),
         }
     }
 
