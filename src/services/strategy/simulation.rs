@@ -274,7 +274,7 @@ impl Simulator {
             value: Some(U256::ZERO),
             ..Default::default()
         };
-        let block = BlockId::Number(BlockNumberOrTag::Pending);
+        let block = debug_trace_block_id();
         let trace_options = GethDebugTracingCallOptions::default();
         match self
             .provider
@@ -340,7 +340,7 @@ impl Simulator {
         };
         let bundle = Bundle::from(vec![req]);
         let context = StateContext {
-            block_number: Some(BlockId::Number(BlockNumberOrTag::Pending)),
+            block_number: Some(debug_trace_block_id()),
             transaction_index: None,
         };
         let trace_options = GethDebugTracingCallOptions::default();
@@ -527,13 +527,26 @@ impl Simulator {
             return Ok(None);
         }
         let trace_options = debug_trace_options_with_logs(state_override);
-        let block = BlockId::Number(BlockNumberOrTag::Pending);
+        let block = debug_trace_block_id();
         match self
             .provider
-            .debug_trace_call_callframe(req.clone(), block, trace_options)
+            .raw_request::<_, serde_json::Value>(
+                "debug_traceCall".into(),
+                serde_json::json!([req, block, trace_options]),
+            )
             .await
         {
-            Ok(frame) => Ok(Some(call_frame_to_outcome(frame))),
+            Ok(value) => match parse_debug_trace_call_result(&value) {
+                TraceParse::Outcome(outcome) => Ok(Some(outcome)),
+                TraceParse::Fallback => {
+                    tracing::debug!(
+                        target: "simulation",
+                        backend = "debug_trace_call",
+                        "debug_traceCall returned a non-callTracer result; falling back"
+                    );
+                    Ok(None)
+                }
+            },
             Err(e) => {
                 let rpc_code = rpc_error_info(&e).code;
                 if rpc_method_unavailable(&e) {
@@ -753,28 +766,42 @@ impl Simulator {
         }
         let bundle = Bundle::from(txs.to_vec());
         let context = StateContext {
-            block_number: Some(BlockId::Number(BlockNumberOrTag::Pending)),
+            block_number: Some(debug_trace_block_id()),
             transaction_index: None,
         };
         let trace_options = debug_trace_options_with_logs(state_override);
 
         match self
             .provider
-            .debug_trace_call_many_callframe(vec![bundle], context, trace_options)
+            .raw_request::<_, serde_json::Value>(
+                "debug_traceCallMany".into(),
+                serde_json::json!([[bundle], context, trace_options]),
+            )
             .await
         {
-            Ok(traces) => {
-                if traces.is_empty() {
-                    return Ok(None);
+            Ok(value) => match parse_debug_trace_call_many_result(&value) {
+                TraceParseMany::Outcomes(outcomes) if outcomes.len() == txs.len() => {
+                    Ok(Some(outcomes))
                 }
-                let mut outcomes = Vec::new();
-                for trace_set in traces {
-                    for frame in trace_set {
-                        outcomes.push(call_frame_to_outcome(frame));
-                    }
+                TraceParseMany::Outcomes(outcomes) => {
+                    tracing::warn!(
+                        target: "simulation",
+                        backend = "debug_trace_call_many",
+                        expected = txs.len(),
+                        got = outcomes.len(),
+                        "debug_traceCallMany outcome count mismatch; falling back"
+                    );
+                    Ok(None)
                 }
-                Ok(Some(outcomes))
-            }
+                TraceParseMany::Fallback => {
+                    tracing::debug!(
+                        target: "simulation",
+                        backend = "debug_trace_call_many",
+                        "debug_traceCallMany returned a non-callTracer result; falling back"
+                    );
+                    Ok(None)
+                }
+            },
             Err(e) => {
                 let rpc_code = rpc_error_info(&e).code;
                 if rpc_method_unavailable(&e) && self.mark_debug_trace_missing() {
@@ -794,6 +821,166 @@ impl Simulator {
             }
         }
     }
+}
+
+fn debug_trace_block_id() -> BlockId {
+    BlockId::Number(BlockNumberOrTag::Latest)
+}
+
+#[derive(Debug)]
+enum TraceParse {
+    Outcome(SimulationOutcome),
+    Fallback,
+}
+
+#[derive(Debug)]
+enum TraceParseMany {
+    Outcomes(Vec<SimulationOutcome>),
+    Fallback,
+}
+
+fn parse_u64_hex_or_dec(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                trimmed.parse::<u64>().ok()
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_hex_bytes(value: Option<&serde_json::Value>) -> Vec<u8> {
+    let Some(serde_json::Value::String(raw)) = value else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.is_empty() {
+        return Vec::new();
+    }
+    hex::decode(hex).unwrap_or_default()
+}
+
+fn looks_like_call_frame(value: &serde_json::Value) -> bool {
+    value.get("from").is_some() && (value.get("type").is_some() || value.get("input").is_some())
+}
+
+fn looks_like_struct_log_trace(value: &serde_json::Value) -> bool {
+    value.get("from").is_none()
+        && (value.get("failed").is_some()
+            || value.get("structLogs").is_some()
+            || value.get("returnValue").is_some())
+}
+
+fn struct_logs_empty(value: &serde_json::Value) -> bool {
+    match value.get("structLogs") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(items)) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Nethermind 2.3.0 can answer `debug_traceCallMany` with a fabricated default-tracer
+/// fail object `{gas, failed: true, returnValue: "0x", structLogs: []}` and no `from`.
+/// That payload is not a completed simulation.
+fn is_inconclusive_struct_log_trace(value: &serde_json::Value) -> bool {
+    looks_like_struct_log_trace(value)
+        && value.get("failed").and_then(|v| v.as_bool()) == Some(true)
+        && parse_hex_bytes(
+            value
+                .get("returnValue")
+                .or_else(|| value.get("return_value")),
+        )
+        .is_empty()
+        && struct_logs_empty(value)
+        && value.get("error").is_none()
+}
+
+fn struct_log_trace_to_outcome(value: &serde_json::Value) -> Option<SimulationOutcome> {
+    if !looks_like_struct_log_trace(value) || is_inconclusive_struct_log_trace(value) {
+        return None;
+    }
+    let failed = value
+        .get("failed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let gas_used = value.get("gas").and_then(parse_u64_hex_or_dec).unwrap_or(0);
+    let return_data = parse_hex_bytes(
+        value
+            .get("returnValue")
+            .or_else(|| value.get("return_value")),
+    );
+    let success = !failed;
+    let reason = if success {
+        None
+    } else {
+        Some(decode_flashloan_revert(&return_data))
+    };
+    Some(SimulationOutcome {
+        success,
+        gas_used,
+        return_data,
+        reason,
+        settled_profits: Vec::new(),
+    })
+}
+
+fn parse_debug_trace_call_result(value: &serde_json::Value) -> TraceParse {
+    if looks_like_call_frame(value)
+        && let Ok(frame) = serde_json::from_value::<CallFrame>(value.clone())
+    {
+        return TraceParse::Outcome(call_frame_to_outcome(frame));
+    }
+    if let Some(outcome) = struct_log_trace_to_outcome(value) {
+        return TraceParse::Outcome(outcome);
+    }
+    TraceParse::Fallback
+}
+
+fn flatten_trace_many_items(value: &serde_json::Value) -> Option<Vec<&serde_json::Value>> {
+    let outer = value.as_array()?;
+    if outer.is_empty() {
+        return Some(Vec::new());
+    }
+    if outer.iter().all(|item| item.is_object()) {
+        return Some(outer.iter().collect());
+    }
+    let mut items = Vec::new();
+    for bundle in outer {
+        let inner = bundle.as_array()?;
+        for item in inner {
+            items.push(item);
+        }
+    }
+    Some(items)
+}
+
+fn parse_debug_trace_call_many_result(value: &serde_json::Value) -> TraceParseMany {
+    let Some(items) = flatten_trace_many_items(value) else {
+        return TraceParseMany::Fallback;
+    };
+    if items.is_empty() {
+        return TraceParseMany::Fallback;
+    }
+    let mut outcomes = Vec::with_capacity(items.len());
+    for item in items {
+        match parse_debug_trace_call_result(item) {
+            TraceParse::Outcome(outcome) => outcomes.push(outcome),
+            TraceParse::Fallback => return TraceParseMany::Fallback,
+        }
+    }
+    TraceParseMany::Outcomes(outcomes)
 }
 
 fn non_stateful_eth_call_bundle_outcomes(count: usize) -> Vec<SimulationOutcome> {
@@ -1526,6 +1713,218 @@ mod tests {
         assert_eq!(
             options["stateOverrides"][format!("{signer:#x}")]["nonce"],
             "0x9"
+        );
+    }
+
+    #[test]
+    fn debug_trace_probe_uses_latest_block_tag() {
+        assert_eq!(
+            debug_trace_block_id(),
+            BlockId::Number(BlockNumberOrTag::Latest)
+        );
+    }
+
+    #[test]
+    fn parse_debug_trace_call_many_reads_call_frames() {
+        let value = serde_json::json!([[{
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x2222222222222222222222222222222222222222",
+            "gas": "0x5208",
+            "gasUsed": "0x5208",
+            "input": "0x",
+            "output": "0x",
+            "type": "CALL"
+        }]]);
+        match parse_debug_trace_call_many_result(&value) {
+            TraceParseMany::Outcomes(outcomes) => {
+                assert_eq!(outcomes.len(), 1);
+                assert!(outcomes[0].success);
+                assert_eq!(outcomes[0].gas_used, 21_000);
+            }
+            TraceParseMany::Fallback => panic!("call frames should parse"),
+        }
+    }
+
+    #[test]
+    fn parse_nethermind_struct_log_success_without_from() {
+        let value = serde_json::json!([[{
+            "gas": 21000,
+            "failed": false,
+            "returnValue": "0x",
+            "structLogs": []
+        }]]);
+        match parse_debug_trace_call_many_result(&value) {
+            TraceParseMany::Outcomes(outcomes) => {
+                assert_eq!(outcomes.len(), 1);
+                assert!(outcomes[0].success);
+                assert_eq!(outcomes[0].gas_used, 21_000);
+            }
+            TraceParseMany::Fallback => {
+                panic!("successful Nethermind struct-log traces should parse")
+            }
+        }
+    }
+
+    #[test]
+    fn parse_nethermind_fabricated_fail_trace_falls_back() {
+        let value = serde_json::json!([[{
+            "gas": 250000,
+            "failed": true,
+            "returnValue": "0x",
+            "structLogs": []
+        }]]);
+        assert!(matches!(
+            parse_debug_trace_call_many_result(&value),
+            TraceParseMany::Fallback
+        ));
+        assert!(matches!(
+            parse_debug_trace_call_result(&serde_json::json!({
+                "gas": "0x3d090",
+                "failed": true,
+                "returnValue": "0x",
+                "structLogs": []
+            })),
+            TraceParse::Fallback
+        ));
+    }
+
+    #[tokio::test]
+    async fn nethermind_struct_log_call_many_falls_back_instead_of_failing_success() {
+        let rpc = spawn_json_rpc_mock(|method, _params| {
+            if method == "debug_traceCallMany" {
+                return Ok(serde_json::json!([[{
+                    "gas": 250000,
+                    "failed": true,
+                    "returnValue": "0x",
+                    "structLogs": []
+                }]]));
+            }
+            if method == "eth_estimateGas" {
+                return Ok(serde_json::json!("0x5208"));
+            }
+            if method == "eth_call" {
+                return Ok(serde_json::json!("0x"));
+            }
+            Err("method not found".to_string())
+        })
+        .await;
+
+        let provider = HttpProvider::new_http(rpc.parse().expect("url"));
+        let simulator = Simulator::new(provider, SimulationBackend::new("debug_tracecall"));
+        let request = TransactionRequest {
+            from: Some(Address::repeat_byte(0x11)),
+            to: Some(TxKind::Call(Address::repeat_byte(0x22))),
+            gas: Some(21_000),
+            ..Default::default()
+        };
+        let outcomes = simulator
+            .simulate_bundle_requests(&[request], None)
+            .await
+            .expect("simulate");
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            outcomes[0].success,
+            "a fabricated Nethermind fail trace must fall back instead of scoring a successful call as failed"
+        );
+        assert_eq!(outcomes[0].gas_used, 21_000);
+    }
+
+    #[tokio::test]
+    async fn debug_trace_call_probe_accepts_latest_when_pending_is_unsupported() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock rpc");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        let n = match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..header_end]);
+                            let content_length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            let body_start = header_end + 4;
+                            if buf.len() >= body_start + content_length {
+                                let body = &buf[body_start..body_start + content_length];
+                                let request: serde_json::Value =
+                                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                                let id = request.get("id").cloned().unwrap_or(serde_json::json!(1));
+                                let method = request
+                                    .get("method")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default();
+                                let params = request
+                                    .get("params")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null);
+                                let block = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                                let response = if method == "debug_traceCall" && block == "pending"
+                                {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": "tracing on top of pending is not supported"
+                                        }
+                                    })
+                                } else if method == "debug_traceCall" && block == "latest" {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "gas": 21000,
+                                            "failed": false,
+                                            "returnValue": "0x",
+                                            "structLogs": []
+                                        }
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32601, "message": "method not found" }
+                                    })
+                                };
+                                let payload = response.to_string();
+                                let http = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = socket.write_all(http.as_bytes()).await;
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let provider = HttpProvider::new_http(format!("http://{addr}").parse().expect("url"));
+        let simulator = Simulator::new(provider, SimulationBackend::new("debug_tracecall"));
+        assert!(
+            simulator.probe_debug_trace_call_internal().await,
+            "latest debug_traceCall must count as available when pending is rejected"
         );
     }
 }
