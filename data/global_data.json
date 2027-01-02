@@ -14577,18 +14577,6 @@
       "variant": "direct"
     },
     {
-      "name": "TrueUSD",
-      "symbol": "TUSD",
-      "pair": "TUSD/ETH",
-      "base": "TUSD",
-      "quote": "ETH",
-      "chainId": 1,
-      "address": "0x3886BA987236181D98F2401c507Fb8BeA7871dF2",
-      "assetType": "Crypto",
-      "marketHours": "Crypto",
-      "variant": "direct"
-    },
-    {
       "name": "True USD",
       "symbol": "TUSD",
       "pair": "TUSD/USD",
